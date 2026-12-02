@@ -2,6 +2,23 @@
 
 All notable changes to **Plugin Installer for Antigravity** are documented in this file.
 
+## v1.2.0 (2026-12-02)
+
+### Added
+- 新增跨平台自动热更新与热重载引擎（`server/hot-reload.mjs`）：在 Windows、macOS、Linux 上更新已启用的全局插件时，自动执行原子化的 `config.json` 禁用 → 缓冲等待 → 备份替换（或 Windows 监听目录原地同步）→ 原子化重新启用流程，无需手动预禁用或重启 Antigravity 即可立即生效。
+- 在安装与重装接口（`install_plugin`、`app_install_plugin`、`app_reinstall_plugin`）中新增结构化 `hotReload` 结果元数据（含 `method`、`reason`、`reloaded`、`manualActionRequired`、`manualHint`、`customizationUri`），并在 MCP App 前端面板中展示中英双语热重载状态与手动回退引导。
+- 新增 `tests/tier5-hardening.test.mjs` 安全与边界加固测试，并全面扩展单元测试（43 项）与 4 层级 E2E 测试套件，覆盖并发串行锁、符号链接自覆盖防护、热重载完整状态机、Windows 文件锁及回滚一致性验证。
+
+### Changed
+- 升级 `scripts/install-local.mjs` 本地部署脚本，复用 `installPlugin({ hotReload: true })` 流程实现自动热更新。
+- 同步更新 `README.md`、`README.zh-CN.md` 与 `skills/install-plugin/SKILL.md`，补充自动热更新/热重载流程与手动回退场景说明。
+- 同步 MCP Server 与 MCP App 客户端版本号至 `1.2.0`。
+
+### Fixed
+- 修复多个安全与跨平台边界问题：阻止指向目标目录或其祖先的符号链接/Junction 覆盖安装；序列化并发 `config.json`、同插件更新与 `InstallRegistry` 写入防止互相覆盖；修复 `~/` 路径展开尾部斜杠及 Windows 下工作区路径大小写不一致导致的匹配失败。
+- 修复 `collectSkills` 的同级目录前缀绕过风险、`extractTarGz` 对超长路径（GNU LongLink / PAX）与 npm semver 范围解析的支持、`normalizeRegistryUrl` 命令注入防护，以及 `InstallRegistry` 面对非对象损坏数据的容错。
+- 强化 Windows 文件锁处理与测试稳定性：支持外部备份目录、未变更原生二进制跳过、锁感知卸载、原地同步剪枝阶段锁回滚及只读文件覆写，并在测试辅助脚本中优先使用 PowerShell 7（`pwsh`）避免 Windows PowerShell 5.1 管道挂起。
+
 ## v1.1.1 (2026-11-26)
 
 ### Changed

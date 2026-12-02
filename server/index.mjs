@@ -41,7 +41,7 @@ const installRegistry = new InstallRegistry(dataDir || process.env.PLUGIN_DATA |
 
 const server = new McpStdioServer({
   name: 'plugin-installer',
-  version: '1.1.0',
+  version: '1.2.0',
 });
 
 function formatInstallPluginResultText(installResult) {

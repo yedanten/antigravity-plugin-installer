@@ -102,7 +102,7 @@ const state: AppState = {
   },
 };
 
-const app = new App({ name: 'Plugin Installer', version: '1.1.0' }, {});
+const app = new App({ name: 'Plugin Installer', version: '1.2.0' }, {});
 let toastTimer: number | null = null;
 
 function esc(value: string): string {
