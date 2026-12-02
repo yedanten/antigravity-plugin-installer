@@ -29,11 +29,22 @@ export function spawnMcpClient({
   let stdoutBuf = '';
   let stderrBuf = '';
   const pending = new Map();
+  const exitCallbacks = new Set();
   let closed = false;
+  let exitInfo = null;
 
   const exitPromise = new Promise((resolve) => {
     child.on('exit', (code, signal) => {
       closed = true;
+      exitInfo = { code, signal };
+      for (const cb of exitCallbacks) {
+        try {
+          cb(exitInfo);
+        } catch {
+          // Ignore callback errors
+        }
+      }
+      exitCallbacks.clear();
       for (const [id, entry] of pending.entries()) {
         clearTimeout(entry.timer);
         entry.reject(
@@ -227,6 +238,16 @@ export function spawnMcpClient({
     readResource,
     callTool,
     getStderr: () => stderrBuf,
+    isClosed: () => closed,
+    onExit: (cb) => {
+      if (typeof cb !== 'function') return () => {};
+      if (closed) {
+        cb(exitInfo || { code: null, signal: null });
+        return () => {};
+      }
+      exitCallbacks.add(cb);
+      return () => exitCallbacks.delete(cb);
+    },
     close,
   };
 }

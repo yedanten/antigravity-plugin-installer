@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { installPlugin } from '../server/installer.mjs';
 import { validatePluginDir } from '../server/validator.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -61,26 +62,26 @@ if (isMain) {
       process.exit(1);
     }
 
-    const pluginsRoot =
-      process.env.ANTIGRAVITY_PLUGINS_DIR ||
-      path.join(os.homedir(), '.gemini', 'config', 'plugins');
-    const targetDir = path.join(pluginsRoot, validation.manifest.name);
+    const result = await installPlugin({
+      source: stageDir,
+      sourceType: 'local',
+      mode: 'copy',
+      scope: 'global',
+      targetDirName: validation.manifest.name,
+      overwrite: true,
+      hotReload: true,
+      pluginRoot: '',
+    });
 
-    await fs.mkdir(pluginsRoot, { recursive: true });
-
-    try {
-      const st = await fs.lstat(targetDir);
-      if (st.isSymbolicLink()) {
-        await fs.unlink(targetDir);
-      } else {
-        await fs.rm(targetDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-      }
-    } catch {
-      // Not installed yet
+    const reloadNote = result.hotReload?.reloaded
+      ? `hot-reloaded (${result.hotReload.method})`
+      : result.replacementMode;
+    console.log(
+      `Synced "${validation.manifest.name}" v${validation.manifest.version} -> ${result.plugin.path} [${reloadNote}]`,
+    );
+    if (result.hotReload?.manualActionRequired && result.hotReload.manualHint) {
+      console.log(`Note: ${result.hotReload.manualHint}`);
     }
-
-    await copyRecursive(stageDir, targetDir);
-    console.log(`Synced "${validation.manifest.name}" v${validation.manifest.version} -> ${targetDir}`);
   } finally {
     await fs.rm(stageDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }

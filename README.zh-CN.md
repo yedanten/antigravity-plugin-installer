@@ -26,7 +26,7 @@
   - 内置可折叠格式引导与“填入示例”按钮、分支/子目录选项、全局/工作区安装范围切换，以及同名插件冲突一键覆盖重试。
 - **已安装插件管理**：
   - 统一展示全局、工作区与内置插件，呈现图标、版本、来源标签、组件统计徽章（`Skills`、`MCP`、`Agents`、`Rules`、`Hooks`、`Sidecars`）与清单校验提示。
-  - 展示插件当前启停状态（只读解析 `config.json`，不绕过 Language Server 直接写配置）并提供前往 Antigravity 原生 **Customizations** 页面的实时启停指引与 `customization://<dir>` 快捷跳转；支持基于来源记录的一键 **更新 / 重装**（原子备份替换与失败回滚，遇到运行中文件锁定时给出明确引导）以及带二次确认的安全 **卸载**（严格保护内置插件与自身目录）。
+  - 展示插件当前启停状态，并提供前往 Antigravity 原生 **Customizations** 页面的实时启停指引与 `customization://<dir>` 快捷跳转；支持基于来源记录的一键 **更新 / 重装**，对全局插件默认自动执行**热更新与热重载**（原子切换 `config.json` + 备份替换或监视目录原地同步，保留原有禁用状态并在异常时完整回滚文件与配置；仅在不支持或持续锁定时回退并给出明确手动引导），以及带二次确认的安全 **卸载**（严格保护内置插件与自身目录）。
 - **零运行时依赖**：
   - MCP Server 完全基于 Node.js（`>= 18.18.0`）原生模块实现，克隆或安装后无需执行 `npm install` 即可开箱即用。
 
@@ -71,7 +71,11 @@ npm run install:local
 1. **打开界面**：点击 Antigravity 左侧栏中的 **Plugin Installer**（或从右侧辅助面板 `+` 菜单打开）。
 2. **安装插件**：点击页面右上角 **`+ Install Plugin`** 按钮，粘贴 GitHub 地址、npm 包名或本地插件目录路径，按需调整分支、子目录、镜像源或安装范围后点击 **安装插件**。
 3. **对话唤起**：在聊天中输入 `/install-plugin`，或直接让 Agent 打开插件安装器 / 安装指定插件地址。
-4. **启用与禁用**：新安装的插件默认自动启用并热加载。由于 Antigravity 由 Language Server 统一管理 MCP Server、Sidecar、Hooks 与 Rules 的热重载，请在 Antigravity 原生 **Customizations（自定义）→ Installed** 页面切换启用/禁用（可在 **Plugin Installer** 卡片上点击“原生启停”查看或发送 `customization://<dir>` 跳转链接）。
+4. **启用与禁用**：新安装的插件默认自动启用并热加载。由于 Antigravity 由 Language Server 统一管理 MCP Server、Sidecar、Hooks 与 Rules 的热重载，请在 Antigravity 原生 **Customizations（自定义）→ Installed** 页面切换启用/禁用（可在 **Plugin Installer** 卡片上点击“原生启停”查看或发送 `customization://<dir>` 跳转链接）。请勿手工直接编辑 `~/.gemini/config/config.json`。
+5. **更新与热重载**：在插件卡片点击 **更新**（或安装时勾选覆盖）即可在 **Windows**、**macOS** 与 **Linux** 下自动完成更新与热重载，无需先手动禁用插件，也无需重启 Antigravity：
+   - **已启用的全局插件**：自动执行 `config.json` 原子禁用 → 等待进程释放 → 备份替换（或在 Windows 目录监视占用时回退为原地同步）→ 自动恢复启用，使新版 Skills、MCP Server、Sidecar、Hooks 与 Rules 立即生效。
+   - **已禁用的全局插件**：原地更新插件文件并保持原有的禁用状态，不会擅自启用。
+   - **手动回退场景**：当目标插件或当前状态不支持自动热重载，或热重载失败时——例如 **工作区插件**（`.agents/plugins`）、**内置插件**、更新 **Plugin Installer 自身**（请使用 `npm run install:local` 或 `agy plugin install`）、文件被外部进程持续锁定，或 `config.json` 格式损坏/不可写——Plugin Installer 会在出错时自动回滚文件与配置，并弹出清晰的手动回退指引（`customization://<dir>` / 重启提示）。
 
 ## 可选环境变量
 
@@ -82,7 +86,7 @@ npm run install:local
 | `ANTIGRAVITY_PLUGINS_DIR` | 自定义全局插件目录路径（默认 `~/.gemini/config/plugins`）。 |
 | `ANTIGRAVITY_BUILTIN_PLUGINS_DIR` | 自定义只读扫描的内置插件目录路径。 |
 | `ANTIGRAVITY_APP_DATA_DIR` | 自定义 Antigravity 应用数据目录（用于回退解析 `builtin/plugins`）。 |
-| `ANTIGRAVITY_CONFIG_PATH` | 自定义只读解析插件启停状态的 `config.json` 路径。 |
+| `ANTIGRAVITY_CONFIG_PATH` | 自定义用于读取插件启停状态及执行更新热重载切换的 `config.json` 路径。 |
 | `PLUGIN_INSTALLER_APP_HTML` | 指向自定义 HTML 路径，便于开发 UI 时热重载调试。 |
 
 ## 本地开发与构建

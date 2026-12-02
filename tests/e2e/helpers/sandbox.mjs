@@ -1,4 +1,6 @@
+import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -397,6 +399,194 @@ export async function createSandbox(prefix = 'agy-e2e-') {
     return fs.readFile(targetPath, 'utf8');
   }
 
+  function isPlainObject(value) {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function assertConfigShapePreserved(beforeObj, afterObj, { dirName, expectedEnabled } = {}) {
+    assert.ok(isPlainObject(beforeObj), 'beforeObj must be a plain object');
+    assert.ok(isPlainObject(afterObj), 'afterObj must be a plain object');
+
+    const beforeTopKeys = Object.keys(beforeObj).filter((k) => k !== 'plugins').sort();
+    const afterTopKeys = Object.keys(afterObj).filter((k) => k !== 'plugins').sort();
+    assert.deepEqual(afterTopKeys, beforeTopKeys, 'Top-level config keys altered unexpectedly');
+    for (const key of beforeTopKeys) {
+      assert.deepEqual(afterObj[key], beforeObj[key], `Top-level config key "${key}" mutated`);
+    }
+
+    const beforePlugins = isPlainObject(beforeObj.plugins) ? beforeObj.plugins : {};
+    const afterPlugins = isPlainObject(afterObj.plugins) ? afterObj.plugins : {};
+    const beforeSiblingKeys = Object.keys(beforePlugins).filter((k) => k !== dirName).sort();
+    const afterSiblingKeys = Object.keys(afterPlugins).filter((k) => k !== dirName).sort();
+    assert.deepEqual(
+      afterSiblingKeys,
+      beforeSiblingKeys,
+      'Sibling plugin keys in config.json altered unexpectedly',
+    );
+    for (const key of beforeSiblingKeys) {
+      assert.deepEqual(
+        afterPlugins[key],
+        beforePlugins[key],
+        `Sibling plugin "${key}" config entry mutated`,
+      );
+    }
+
+    if (expectedEnabled !== undefined && dirName) {
+      assert.equal(
+        afterPlugins[dirName]?.enabled,
+        expectedEnabled,
+        `Expected plugins["${dirName}"].enabled === ${expectedEnabled}`,
+      );
+    }
+  }
+
+  async function watchConfigTransitions({
+    dirName,
+    targetPath = configPath,
+    pollIntervalMs = 10,
+  } = {}) {
+    const resolvedTarget = path.resolve(targetPath);
+    const parentDir = path.dirname(resolvedTarget);
+    const baseName = path.basename(resolvedTarget);
+    const events = [];
+    const enabledSequence = [];
+    let lastRawSignature = null;
+    let sampling = false;
+
+    async function sample() {
+      if (sampling) return;
+      sampling = true;
+      try {
+        let raw = null;
+        let exists = true;
+        try {
+          raw = await fs.readFile(resolvedTarget, 'utf8');
+        } catch (err) {
+          if (err && err.code === 'ENOENT') {
+            exists = false;
+          } else {
+            return;
+          }
+        }
+        const sig = exists ? `1:${raw}` : '0:';
+        if (sig === lastRawSignature) return;
+
+        let parsed = null;
+        let enabled;
+        if (exists) {
+          try {
+            parsed = parseJsoncLoose(raw);
+            const entry = parsed?.plugins?.[dirName];
+            enabled = typeof entry?.enabled === 'boolean' ? entry.enabled : undefined;
+          } catch {
+            // Mid-write or intentionally corrupt; skip recording partial JSON
+            return;
+          }
+        }
+
+        lastRawSignature = sig;
+        events.push({
+          timestamp: Date.now(),
+          exists,
+          enabled,
+          parsed,
+        });
+
+        const seqValue = exists ? enabled : undefined;
+        if (
+          enabledSequence.length === 0 ||
+          enabledSequence[enabledSequence.length - 1] !== seqValue
+        ) {
+          enabledSequence.push(seqValue);
+        }
+      } finally {
+        sampling = false;
+      }
+    }
+
+    await sample();
+
+    let watcher = null;
+    try {
+      await fs.mkdir(parentDir, { recursive: true });
+      watcher = fsSync.watch(parentDir, (_eventType, filename) => {
+        if (!filename || filename === baseName) {
+          void sample();
+        }
+      });
+      watcher.on('error', () => {});
+    } catch {
+      watcher = null;
+    }
+
+    const timer = setInterval(() => {
+      void sample();
+    }, pollIntervalMs);
+
+    return {
+      async stop() {
+        clearInterval(timer);
+        if (watcher) {
+          try {
+            watcher.close();
+          } catch {
+            // Ignore
+          }
+        }
+        await sample();
+        return { events, enabledSequence };
+      },
+    };
+  }
+
+  async function makeConfigUnwritable({ targetPath = configPath } = {}) {
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() === 0) {
+      return {
+        skippedAsRoot: true,
+        async restore() {},
+      };
+    }
+
+    const resolvedTarget = path.resolve(targetPath);
+    const parentDir = path.dirname(resolvedTarget);
+    let restored = false;
+
+    async function restore() {
+      if (restored) return;
+      restored = true;
+      if (process.platform !== 'win32') {
+        await fs.chmod(parentDir, 0o755).catch(() => {});
+      }
+      await fs.chmod(resolvedTarget, 0o666).catch(() => {});
+    }
+
+    onCleanup(restore);
+
+    if (process.platform === 'win32') {
+      try {
+        await fs.stat(resolvedTarget);
+        await fs.chmod(resolvedTarget, 0o444);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') {
+          await fs.mkdir(parentDir, { recursive: true });
+          await fs.writeFile(resolvedTarget, '{}\n', 'utf8');
+          await fs.chmod(resolvedTarget, 0o444);
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      await fs.mkdir(parentDir, { recursive: true });
+      await fs.chmod(resolvedTarget, 0o444).catch(() => {});
+      await fs.chmod(parentDir, 0o555);
+    }
+
+    return {
+      skippedAsRoot: false,
+      restore,
+    };
+  }
+
   async function readInstallRegistry() {
     const raw = await fs.readFile(path.join(dataDir, 'install-registry.json'), 'utf8');
     return JSON.parse(raw);
@@ -520,6 +710,9 @@ export async function createSandbox(prefix = 'agy-e2e-') {
     readConfig,
     readConfigRaw,
     readInstallRegistry,
+    assertConfigShapePreserved,
+    watchConfigTransitions,
+    makeConfigUnwritable,
     stageSandboxedSelfCopy,
     runAgy,
     findAgyBin,

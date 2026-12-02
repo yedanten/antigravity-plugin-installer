@@ -85,11 +85,48 @@ export interface InstallStep {
   message: string;
 }
 
+export type HotReloadMethod =
+  | 'config-toggle'
+  | 'config-toggle+in-place-sync'
+  | 'none'
+  | 'manual-fallback';
+
+export type HotReloadReason =
+  | 'ok'
+  | 'fresh-install'
+  | 'originally-disabled'
+  | 'workspace-scope'
+  | 'builtin-scope'
+  | 'self-update-blocked'
+  | 'hot-reload-disabled'
+  | 'invalid-dir-name'
+  | 'config-corrupt'
+  | 'config-unwritable'
+  | 'reenable-failed'
+  | 'locked-after-disable'
+  | 'update-failed';
+
+export interface HotReloadResult {
+  supported: boolean;
+  attempted: boolean;
+  succeeded: boolean;
+  reloaded: boolean;
+  fallbackUsed: boolean;
+  manualActionRequired: boolean;
+  method: HotReloadMethod;
+  previousEnabled: boolean | null;
+  restoredEnabled: boolean | null;
+  reason: HotReloadReason;
+  manualHint?: string;
+  customizationUri?: string;
+}
+
 export interface InstallResultPayload {
   ok: boolean;
   overwrote?: boolean;
   enabled?: boolean;
   replacementMode?: 'fresh' | 'replace' | 'in-place';
+  hotReload?: HotReloadResult;
   plugin: {
     dir: string;
     customizationUri?: string;
@@ -118,4 +155,5 @@ export interface InstallToolResponse {
   alreadyDisabled?: boolean;
   customizationUri?: string | null;
   existingDir?: string | null;
+  hotReload?: HotReloadResult | null;
 }

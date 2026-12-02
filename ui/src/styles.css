@@ -388,6 +388,12 @@ button:disabled {
   color: var(--text-danger);
 }
 
+.toast.warning {
+  border-color: var(--border-warning);
+  background: var(--bg-warning);
+  color: var(--text-warning);
+}
+
 /* Plugin Cards Grid */
 .plugin-grid {
   display: grid;
@@ -439,10 +445,30 @@ button:disabled {
   max-width: 100%;
 }
 
+.native-guide-box.is-fallback {
+  background: var(--bg-warning);
+  border-color: var(--border-warning);
+}
+
 .native-guide-title {
   font-weight: 600;
   color: var(--text-info);
   overflow-wrap: anywhere;
+}
+
+.native-guide-box.is-fallback .native-guide-title {
+  color: var(--text-warning);
+}
+
+.native-guide-fallback {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-primary);
+  border: 1px solid var(--border-warning);
+  color: var(--text-warning);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .native-guide-desc {

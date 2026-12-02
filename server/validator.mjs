@@ -173,10 +173,12 @@ async function collectSkills(pluginDir, manifestSkills) {
 
   const seen = new Set();
   const resolvedBase = path.resolve(pluginDir);
+  const normBase = process.platform === 'win32' ? resolvedBase.toLowerCase() : resolvedBase;
 
   for (const root of roots) {
     const resolvedRoot = path.resolve(root);
-    if (!resolvedRoot.startsWith(resolvedBase)) continue;
+    const normRoot = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
+    if (normRoot !== normBase && !normRoot.startsWith(normBase + path.sep)) continue;
     if (!(await isDirectory(resolvedRoot))) continue;
 
     const entries = await fs.readdir(resolvedRoot, { withFileTypes: true });

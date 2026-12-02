@@ -77,11 +77,22 @@ async function connectCdpWebSocket(wsUrl) {
         reject(new Error(`CDP timeout (${timeoutMs}ms) on ${method}`));
       }, timeoutMs);
       pending.set(id, { method, resolve, reject, timer });
-      ws.send(JSON.stringify({ id, method, params }));
+      try {
+        ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        pending.delete(id);
+        reject(err);
+      }
     });
   }
 
   function close() {
+    for (const [, entry] of pending) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error('CDP WebSocket closed'));
+    }
+    pending.clear();
     try {
       ws.close();
     } catch {
@@ -115,6 +126,7 @@ function buildHostPageHtml(initialHostContext, initialHostCapabilities) {
     window.__hostCapabilities = ${capsJson};
     window.__pendingToolResult = null;
     window.__toolCalls = [];
+    window.__toolResults = [];
     window.__sentMessages = [];
 
     const frame = document.getElementById('app-frame');
@@ -189,6 +201,12 @@ function buildHostPageHtml(initialHostContext, initialHostCapabilities) {
             body: JSON.stringify({ name: params.name, arguments: params.arguments || {} })
           });
           const data = await resp.json();
+          window.__toolResults.push({
+            name: params.name,
+            arguments: params.arguments || {},
+            result: data ? data.result || null : null,
+            rpcError: data ? data.rpcError || null : null
+          });
           if (data && data.rpcError) {
             frame.contentWindow.postMessage({
               jsonrpc: '2.0',
@@ -292,7 +310,11 @@ async function createMcpAppHostServer(
   const addr = server.address();
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
-    close: () => new Promise((resolve) => server.close(() => resolve())),
+    close: () =>
+      new Promise((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      }),
   };
 }
 
@@ -367,6 +389,7 @@ export async function launchHeadlessBrowser() {
     toolDelayMs = 0,
     toolDelayFor = null,
     waitForReady = true,
+    readyTimeoutMs = 12000,
   }) {
     const hostServer = await createMcpAppHostServer(mcpClient, {
       hostContext,
@@ -375,39 +398,25 @@ export async function launchHeadlessBrowser() {
       toolDelayFor,
     });
 
-    const { targetId } = await browserCdp.send('Target.createTarget', {
-      url: 'about:blank',
-    });
+    let targetId = '';
+    let pageCdp = null;
 
-    let pageWsUrl = '';
-    for (let i = 0; i < 20; i += 1) {
-      const resp = await fetch(`${httpDebugBase}/json/list`);
-      const targets = await resp.json();
-      const match = targets.find((t) => t.id === targetId);
-      if (match?.webSocketDebuggerUrl) {
-        pageWsUrl = match.webSocketDebuggerUrl;
-        break;
+    async function close() {
+      if (pageCdp) {
+        try {
+          pageCdp.close();
+        } catch {
+          // Ignore
+        }
+        pageCdp = null;
       }
-      await new Promise((r) => setTimeout(r, 50));
+      if (targetId) {
+        const idToClose = targetId;
+        targetId = '';
+        await browserCdp.send('Target.closeTarget', { targetId: idToClose }).catch(() => {});
+      }
+      await hostServer.close().catch(() => {});
     }
-
-    if (!pageWsUrl) {
-      await browserCdp.send('Target.closeTarget', { targetId }).catch(() => {});
-      await hostServer.close();
-      throw new Error(`Could not resolve webSocketDebuggerUrl for target ${targetId}`);
-    }
-
-    const pageCdp = await connectCdpWebSocket(pageWsUrl);
-    await pageCdp.send('Page.enable');
-    await pageCdp.send('Runtime.enable');
-    await pageCdp.send('Emulation.setDeviceMetricsOverride', {
-      width: viewport.width,
-      height: viewport.height,
-      deviceScaleFactor: 1,
-      mobile: false,
-    });
-
-    await pageCdp.send('Page.navigate', { url: `${hostServer.baseUrl}/` });
 
     async function evalTop(fnOrCode, ...args) {
       const expr =
@@ -457,6 +466,10 @@ export async function launchHeadlessBrowser() {
       return payload?.value;
     }
 
+    async function getAppText() {
+      return evalInApp((doc) => doc.body?.innerText || '');
+    }
+
     async function waitFor(predicateFn, args = [], { timeoutMs = 10000, intervalMs = 50, label = 'condition' } = {}) {
       const deadline = Date.now() + timeoutMs;
       let lastVal;
@@ -479,26 +492,60 @@ export async function launchHeadlessBrowser() {
       throw new Error(`Timed out waiting for ${label} after ${timeoutMs}ms`);
     }
 
-    if (waitForReady) {
-      await waitForTop(() => Boolean(window.__mcpHostReady), {
-        timeoutMs: 12000,
-        label: 'MCP host ready',
+    try {
+      const created = await browserCdp.send('Target.createTarget', {
+        url: 'about:blank',
       });
-      await waitFor(
-        (doc) => {
-          const app = doc.getElementById('app');
-          if (!app) return false;
-          const hasShell = Boolean(doc.querySelector('.shell'));
-          const stillLoading = Boolean(doc.querySelector('.empty-state .spinner'));
-          return hasShell && !stillLoading;
-        },
-        [],
-        { timeoutMs: 12000, label: 'initial inventory render' },
-      );
-    }
+      targetId = created.targetId;
 
-    async function getAppText() {
-      return evalInApp((doc) => doc.body?.innerText || '');
+      let pageWsUrl = '';
+      for (let i = 0; i < 20; i += 1) {
+        const resp = await fetch(`${httpDebugBase}/json/list`);
+        const targets = await resp.json();
+        const match = targets.find((t) => t.id === targetId);
+        if (match?.webSocketDebuggerUrl) {
+          pageWsUrl = match.webSocketDebuggerUrl;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+
+      if (!pageWsUrl) {
+        throw new Error(`Could not resolve webSocketDebuggerUrl for target ${targetId}`);
+      }
+
+      pageCdp = await connectCdpWebSocket(pageWsUrl);
+      await pageCdp.send('Page.enable');
+      await pageCdp.send('Runtime.enable');
+      await pageCdp.send('Emulation.setDeviceMetricsOverride', {
+        width: viewport.width,
+        height: viewport.height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+
+      await pageCdp.send('Page.navigate', { url: `${hostServer.baseUrl}/` });
+
+      if (waitForReady) {
+        await waitForTop(() => Boolean(window.__mcpHostReady), {
+          timeoutMs: readyTimeoutMs,
+          label: 'MCP host ready',
+        });
+        await waitFor(
+          (doc) => {
+            const app = doc.getElementById('app');
+            if (!app) return false;
+            const hasShell = Boolean(doc.querySelector('.shell'));
+            const stillLoading = Boolean(doc.querySelector('.empty-state .spinner'));
+            return hasShell && !stillLoading;
+          },
+          [],
+          { timeoutMs: readyTimeoutMs, label: 'initial inventory render' },
+        );
+      }
+    } catch (err) {
+      await close();
+      throw err;
     }
 
     async function waitForText(text, opts = {}) {
@@ -579,6 +626,57 @@ export async function launchHeadlessBrowser() {
       return evalTop(() => window.__toolCalls || []);
     }
 
+    async function getToolResults() {
+      return evalTop(() => window.__toolResults || []);
+    }
+
+    async function getToast() {
+      return evalInApp((doc) => {
+        const toast = doc.querySelector('.toast');
+        if (!toast) return { exists: false, type: null, text: '' };
+        return {
+          exists: true,
+          type: toast.classList.contains('error')
+            ? 'error'
+            : toast.classList.contains('warning')
+              ? 'warning'
+              : 'success',
+          text: (toast.innerText || toast.textContent || '').trim(),
+        };
+      });
+    }
+
+    async function getModalStatus() {
+      return evalInApp((doc) => {
+        const modal = doc.querySelector('.modal');
+        if (!modal) {
+          return {
+            open: false,
+            title: '',
+            successText: '',
+            warningText: '',
+            errorText: '',
+            steps: [],
+          };
+        }
+        const titleEl = modal.querySelector('.modal-title');
+        const successEl = modal.querySelector('.alert-success');
+        const warningEl = modal.querySelector('.alert-warning');
+        const dangerEl = modal.querySelector('.alert-danger');
+        const steps = Array.from(modal.querySelectorAll('.steps-list .step-item')).map((el) =>
+          (el.innerText || el.textContent || '').trim(),
+        );
+        return {
+          open: true,
+          title: (titleEl?.innerText || '').trim(),
+          successText: (successEl?.innerText || '').trim(),
+          warningText: (warningEl?.innerText || '').trim(),
+          errorText: (dangerEl?.innerText || '').trim(),
+          steps,
+        };
+      });
+    }
+
     async function getSentMessages() {
       return evalTop(() => window.__sentMessages || []);
     }
@@ -632,12 +730,6 @@ export async function launchHeadlessBrowser() {
       }, pluginId);
     }
 
-    async function close() {
-      pageCdp.close();
-      await browserCdp.send('Target.closeTarget', { targetId }).catch(() => {});
-      await hostServer.close();
-    }
-
     return {
       baseUrl: hostServer.baseUrl,
       evalTop,
@@ -653,6 +745,9 @@ export async function launchHeadlessBrowser() {
       sendToolResult,
       setViewport,
       getToolCalls,
+      getToolResults,
+      getToast,
+      getModalStatus,
       getSentMessages,
       getAppText,
       getCardInfo,

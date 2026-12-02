@@ -10,9 +10,10 @@ import {
 import { McpStdioServer } from './mcp-stdio.mjs';
 import {
   InstallRegistry,
+  expandHomePath,
+  findRegistryEntry,
   isSamePath,
   listInstalledPlugins,
-  registryKey,
   uninstallPlugin,
 } from './plugins.mjs';
 
@@ -42,6 +43,44 @@ const server = new McpStdioServer({
   name: 'plugin-installer',
   version: '1.1.0',
 });
+
+function formatInstallPluginResultText(installResult) {
+  const { plugin, overwrote, hotReload, enabled } = installResult;
+  if (overwrote && hotReload?.reloaded && !hotReload?.manualActionRequired) {
+    return `Updated and hot-reloaded plugin "${plugin.displayName}" (${plugin.dir}) at ${plugin.path}. Changes are active immediately without manual disabling or restarting Antigravity.`;
+  }
+  if (hotReload?.manualActionRequired) {
+    const uriPart = hotReload.customizationUri
+      ? ` Customizations: [${plugin.displayName}](${hotReload.customizationUri})`
+      : '';
+    return `Updated plugin "${plugin.displayName}" (${plugin.dir}) at ${plugin.path}, but automatic hot-reload requires manual action: ${hotReload.manualHint || 'Reload or restart Antigravity.'}${uriPart}`;
+  }
+  if (overwrote && hotReload?.reason === 'originally-disabled' && enabled === false) {
+    return `Updated disabled plugin "${plugin.displayName}" (${plugin.dir}) in place at ${plugin.path}. It remains disabled; enable it when ready in Customizations: [${plugin.displayName}](${plugin.customizationUri})`;
+  }
+  if (overwrote && hotReload?.previousEnabled === false && enabled === true) {
+    return `Updated plugin "${plugin.displayName}" (${plugin.dir}) at ${plugin.path}. The updated manifest no longer marks it disabled, so it is now enabled. Manage it in Customizations: [${plugin.displayName}](customization://${plugin.dir})`;
+  }
+  return `Installed plugin "${plugin.displayName}" (${plugin.dir}) to ${plugin.path}. Manage it in Customizations: [${plugin.displayName}](customization://${plugin.dir})`;
+}
+
+function buildInstallErrorResult(err, { defaultCode, isError }) {
+  const message = err instanceof Error ? err.message : String(err);
+  return {
+    isError,
+    content: [{ type: 'text', text: message }],
+    structuredContent: {
+      ok: false,
+      error: message,
+      code: err?.code || defaultCode,
+      locked: Boolean(err?.locked),
+      alreadyDisabled: Boolean(err?.alreadyDisabled),
+      customizationUri: err?.customizationUri || null,
+      existingDir: err?.existingDir || null,
+      hotReload: err?.hotReload ?? null,
+    },
+  };
+}
 
 // UI Resource
 server.registerResource(
@@ -105,7 +144,10 @@ server.registerTool(
     },
   },
   async (args = {}) => {
-    const workspacePath = typeof args.workspacePath === 'string' ? args.workspacePath : '';
+    const workspacePath =
+      typeof args.workspacePath === 'string' && args.workspacePath.trim()
+        ? expandHomePath(args.workspacePath)
+        : '';
     const inventory = await listInstalledPlugins({ registry: installRegistry, workspacePath });
 
     return {
@@ -192,29 +234,34 @@ server.registerTool(
     },
   },
   async (args = {}) => {
-    const installResult = await installPlugin({
-      ...args,
-      installRegistry,
-    });
-    const workspacePath = args.scope === 'workspace' && args.workspacePath ? args.workspacePath : '';
-    const inventory = await listInstalledPlugins({ registry: installRegistry, workspacePath });
+    try {
+      const installResult = await installPlugin({
+        ...args,
+        installRegistry,
+      });
+      const workspacePath =
+        args.scope === 'workspace' && args.workspacePath ? expandHomePath(args.workspacePath) : '';
+      const inventory = await listInstalledPlugins({ registry: installRegistry, workspacePath });
 
-    return {
-      content: [
-        {
-          type: 'text',
-          text: `Installed plugin "${installResult.plugin.displayName}" (${installResult.plugin.dir}) to ${installResult.plugin.path}. Manage it in Customizations: [${installResult.plugin.displayName}](customization://${installResult.plugin.dir})`,
+      return {
+        content: [
+          {
+            type: 'text',
+            text: formatInstallPluginResultText(installResult),
+          },
+        ],
+        structuredContent: {
+          view: 'manager',
+          lastInstall: installResult,
+          workspacePath,
+          registries: NPM_REGISTRIES,
+          platform: process.platform,
+          ...inventory,
         },
-      ],
-      structuredContent: {
-        view: 'manager',
-        lastInstall: installResult,
-        workspacePath,
-        registries: NPM_REGISTRIES,
-        platform: process.platform,
-        ...inventory,
-      },
-    };
+      };
+    } catch (err) {
+      return buildInstallErrorResult(err, { defaultCode: 'INSTALL_FAILED', isError: true });
+    }
   },
 );
 
@@ -236,7 +283,10 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async (args = {}) => {
-    const workspacePath = typeof args.workspacePath === 'string' ? args.workspacePath : '';
+    const workspacePath =
+      typeof args.workspacePath === 'string' && args.workspacePath.trim()
+        ? expandHomePath(args.workspacePath)
+        : '';
     const inventory = await listInstalledPlugins({ registry: installRegistry, workspacePath });
     return {
       content: [{ type: 'text', text: `Found ${inventory.counts.total} plugins.` }],
@@ -308,32 +358,25 @@ server.registerTool(
         ...args,
         installRegistry,
       });
-      const workspacePath = args.scope === 'workspace' && args.workspacePath ? args.workspacePath : '';
+      const workspacePath =
+        args.scope === 'workspace' && args.workspacePath ? expandHomePath(args.workspacePath) : '';
       const inventory = await listInstalledPlugins({ registry: installRegistry, workspacePath });
 
       return {
-        content: [{ type: 'text', text: `Installed ${result.plugin.displayName}` }],
+        content: [
+          {
+            type: 'text',
+            text: `${result.overwrote ? 'Updated' : 'Installed'} ${result.plugin.displayName}`,
+          },
+        ],
         structuredContent: {
           ok: true,
           install: result,
-          inventory,
+          inventory: workspacePath ? { ...inventory, workspacePath } : inventory,
         },
       };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        isError: false,
-        content: [{ type: 'text', text: message }],
-        structuredContent: {
-          ok: false,
-          error: message,
-          code: err?.code || 'INSTALL_FAILED',
-          locked: Boolean(err?.locked),
-          alreadyDisabled: Boolean(err?.alreadyDisabled),
-          customizationUri: err?.customizationUri || null,
-          existingDir: err?.existingDir || null,
-        },
-      };
+      return buildInstallErrorResult(err, { defaultCode: 'INSTALL_FAILED', isError: false });
     }
   },
 );
@@ -358,7 +401,10 @@ server.registerTool(
   async (args = {}) => {
     try {
       const scope = args.scope || 'global';
-      const workspacePath = typeof args.workspacePath === 'string' ? args.workspacePath : '';
+      const workspacePath =
+        typeof args.workspacePath === 'string' && args.workspacePath.trim()
+          ? expandHomePath(args.workspacePath)
+          : '';
       const initialInventory = await listInstalledPlugins({
         registry: installRegistry,
         workspacePath,
@@ -390,7 +436,7 @@ server.registerTool(
         structuredContent: {
           ok: true,
           removed,
-          inventory,
+          inventory: workspacePath ? { ...inventory, workspacePath } : inventory,
         },
       };
     } catch (err) {
@@ -428,9 +474,12 @@ server.registerTool(
   async (args = {}) => {
     try {
       const scope = args.scope || 'global';
-      const workspacePath = args.workspacePath || '';
+      const workspacePath =
+        typeof args.workspacePath === 'string' && args.workspacePath.trim()
+          ? expandHomePath(args.workspacePath)
+          : '';
       const entries = await installRegistry.readAll();
-      const record = entries[registryKey(scope, args.dir, workspacePath)];
+      const { entry: record } = findRegistryEntry(entries, scope, args.dir, workspacePath);
       if (!record || !record.rawSource) {
         throw new Error(`No saved source metadata found for "${args.dir}".`);
       }
@@ -455,23 +504,11 @@ server.registerTool(
         structuredContent: {
           ok: true,
           install: result,
-          inventory,
+          inventory: workspacePath ? { ...inventory, workspacePath } : inventory,
         },
       };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        isError: false,
-        content: [{ type: 'text', text: message }],
-        structuredContent: {
-          ok: false,
-          error: message,
-          code: err?.code || 'REINSTALL_FAILED',
-          locked: Boolean(err?.locked),
-          alreadyDisabled: Boolean(err?.alreadyDisabled),
-          customizationUri: err?.customizationUri || null,
-        },
-      };
+      return buildInstallErrorResult(err, { defaultCode: 'REINSTALL_FAILED', isError: false });
     }
   },
 );

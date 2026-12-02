@@ -1,17 +1,17 @@
 ---
 name: install-plugin
 description: >-
-  Open the interactive Plugin Installer UI or install an Antigravity plugin
-  directly from a GitHub repository URL, an npm package name, or a local folder.
-  Use when the user asks to install a custom plugin, open the plugin installer
-  panel, or manage installed plugins.
+  Open the interactive Plugin Installer UI or install/update an Antigravity
+  plugin directly from a GitHub repository URL, an npm package name, or a local
+  folder. Use when the user asks to install or update a custom plugin, open the
+  plugin installer panel, or manage installed plugins.
 ---
 
 # Install Plugin
 
 Use this skill when the user wants to open the **Plugin Installer** UI or
-install a third-party/local plugin from a GitHub URL, npm package, or local
-directory path.
+install or update a third-party/local plugin from a GitHub URL, npm package, or
+local directory path.
 
 ## Workflow
 
@@ -22,15 +22,28 @@ directory path.
      local path) and wants to review options first, pass `initialSource` and
      `openModal: true` to `open_plugin_installer`.
 
-2. **Direct installation from chat**:
-   - If the user explicitly asks to install a specific GitHub URL, npm package,
-     or local directory right away, call `install_plugin` with `source` (and
-     optional `registry`, `ref`, `subpath`, `mode`, `overwrite`, or
-     `workspacePath`).
-   - Remind the user that newly installed plugins in `~/.gemini/config/plugins/`
-     are discovered automatically by Antigravity without a restart, and can be
-     enabled or disabled live on Antigravity's native **Customizations** page
-     using `[<name>](customization://<dir>)`.
+2. **Direct installation and hot-updating from chat**:
+   - If the user explicitly asks to install or update a specific GitHub URL, npm
+     package, or local directory right away, call `install_plugin` with `source`
+     (and optional `registry`, `ref`, `subpath`, `mode`, `overwrite`,
+     `targetDirName`, or `workspacePath`).
+   - For **fresh installs** in `~/.gemini/config/plugins/`, remind the user that
+     Antigravity discovers new plugins automatically without a restart and they
+     can toggle enable/disable live on Antigravity's native **Customizations**
+     page using `[<name>](customization://<dir>)`.
+   - For **updates** (`overwrite: true`, or clicking **Update** on a plugin card),
+     global plugins automatically run **hot-update & hot-reload** (atomic
+     `config.json` toggle + backup-replace or watched-directory in-place sync,
+     preserving disabled state when originally disabled). When
+     `hotReload.reloaded === true` or `hotReload.reason === 'originally-disabled'`,
+     do **not** tell the user to pre-disable the plugin or restart Antigravity.
+   - **Manual fallback only when needed**: When `hotReload.manualActionRequired`
+     is `true` or an error such as `SELF_UPDATE_BLOCKED` or
+     `locked-after-disable` is returned (for example: `workspace` or `builtin`
+     plugins, self-updating `plugin-installer` via `npm run install:local` or
+     `agy plugin install`, persistent external file locks, or invalid/unwritable
+     `config.json`), relay `hotReload.manualHint`,
+     `[<name>](customization://<dir>)`, or restart guidance to the user.
 
 3. **Safety guardrails**:
    - Never suggest or run commands that manually hand-edit `~/.gemini/config/config.json`.

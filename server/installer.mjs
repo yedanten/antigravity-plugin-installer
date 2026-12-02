@@ -6,6 +6,13 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import {
+  DEFAULT_DISABLE_SETTLE_MS,
+  beginHotReloadUpdate,
+  buildHotReloadResult,
+  completeHotReloadUpdate,
+  rollbackHotReloadUpdate,
+} from './hot-reload.mjs';
+import {
   expandHomePath,
   getGlobalPluginsDir,
   getWorkspacePluginsDir,
@@ -13,6 +20,8 @@ import {
   readEnabledOverrides,
   registryKey,
   renameWithRetry,
+  validatePluginDirName,
+  withTargetLock,
 } from './plugins.mjs';
 import {
   findManifestPath,
@@ -24,8 +33,8 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
 const RETRYABLE_RM_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY']);
-const DEFAULT_REPLACE_RETRIES = 6;
-const DEFAULT_REPLACE_RETRY_DELAY_MS = 250;
+const DEFAULT_REPLACE_RETRIES = 12;
+const DEFAULT_REPLACE_RETRY_DELAY_MS = 150;
 const DISABLED_RENAME_RETRIES = 2;
 const DISABLED_RENAME_RETRY_DELAY_MS = 100;
 
@@ -38,6 +47,7 @@ export const NPM_REGISTRIES = {
 
 const MAX_TARBALL_BYTES = 50 * 1024 * 1024; // 50 MiB
 const SKIP_COPY_NAMES = new Set(['.git', '.DS_Store', 'Thumbs.db', 'desktop.ini']);
+const NATIVE_BINARY_EXTS = new Set(['.exe', '.dll', '.node', '.pyd', '.so', '.dylib']);
 
 function stripQuotes(str) {
   let s = String(str || '').trim();
@@ -299,6 +309,8 @@ export async function extractTarGz(buffer, destDir) {
     if (allZero) break;
 
     const rawName = readString(header, 0, 100);
+    const modeOctal = readString(header, 100, 8).trim();
+    const parsedMode = modeOctal ? parseInt(modeOctal, 8) : 0o644;
     const sizeOctal = readString(header, 124, 12).trim();
     const typeFlag = String.fromCharCode(header[156] || 0);
     const prefix = readString(header, 345, 155);
@@ -364,27 +376,65 @@ export async function extractTarGz(buffer, destDir) {
       }
       await fs.mkdir(path.dirname(outPath), { recursive: true });
       await fs.writeFile(outPath, entryData);
+      if (process.platform !== 'win32' && Number.isFinite(parsedMode) && parsedMode > 0) {
+        await fs.chmod(outPath, (parsedMode & 0o777) | 0o200);
+      }
     }
     // Symlinks / hardlinks inside remote tarballs are intentionally skipped for security
   }
 }
 
-async function copyDirFiltered(src, dest) {
+async function copyDirFiltered(src, dest, { skipNames = SKIP_COPY_NAMES } = {}) {
   await fs.mkdir(dest, { recursive: true });
   const entries = await fs.readdir(src, { withFileTypes: true });
   for (const entry of entries) {
-    if (SKIP_COPY_NAMES.has(entry.name)) continue;
+    if (skipNames.has(entry.name)) continue;
     const srcPath = path.join(src, entry.name);
     const destPath = path.join(dest, entry.name);
     if (entry.isDirectory()) {
-      await copyDirFiltered(srcPath, destPath);
+      await copyDirFiltered(srcPath, destPath, { skipNames });
     } else if (entry.isSymbolicLink()) {
       const target = await fs.readlink(srcPath);
-      await fs.symlink(target, destPath);
+      const targetStat = await fs.stat(srcPath).catch(() => null);
+      const linkType = targetStat?.isDirectory()
+        ? process.platform === 'win32'
+          ? 'junction'
+          : 'dir'
+        : undefined;
+      await fs.symlink(target, destPath, linkType);
     } else if (entry.isFile()) {
       await fs.copyFile(srcPath, destPath);
+      if (process.platform !== 'win32') {
+        const srcStat = await fs.stat(srcPath);
+        await fs.chmod(destPath, srcStat.mode & 0o777);
+      }
     }
   }
+}
+
+async function moveDirCrossDeviceSafe(srcPath, destPath) {
+  try {
+    await renameWithRetry(srcPath, destPath);
+    return;
+  } catch (err) {
+    if (!err || err.code !== 'EXDEV') {
+      throw err;
+    }
+  }
+  const parentDir = path.dirname(destPath);
+  await fs.mkdir(parentDir, { recursive: true });
+  const tmpDest = path.join(
+    parentDir,
+    `.${path.basename(destPath)}.exdev-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+  );
+  try {
+    await copyDirFiltered(srcPath, tmpDest, { skipNames: new Set() });
+    await renameWithRetry(tmpDest, destPath);
+  } catch (copyErr) {
+    await removePathSafe(tmpDest).catch(() => {});
+    throw copyErr;
+  }
+  await removePathSafe(srcPath);
 }
 
 async function resolvePluginRootInExtracted(baseDir, explicitSubpath = '') {
@@ -556,14 +606,29 @@ function resolveNpmVersion(pkgDoc, requestedVersion) {
   );
 }
 
-function normalizeRegistryUrl(rawRegistry) {
+export function normalizeRegistryUrl(rawRegistry) {
   const trimmed = String(rawRegistry || '').trim();
   if (!trimmed || trimmed === 'official') return NPM_REGISTRIES.official;
   if (trimmed === 'npmmirror') return NPM_REGISTRIES.npmmirror;
   if (!/^https?:\/\//i.test(trimmed)) {
     throw new Error('Custom npm registry must start with https:// or http://.');
   }
-  return trimmed.replace(/\/+$/, '');
+  if (/[\s\u0000-\u001f\u007f"'&|><^%$;`\\]/.test(trimmed)) {
+    throw new Error('Custom npm registry URL contains disallowed characters.');
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Custom npm registry must be a valid https:// or http:// URL.');
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+    throw new Error('Custom npm registry must use a valid http:// or https:// URL.');
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error('Custom npm registry URL must not contain query parameters or fragments.');
+  }
+  return parsed.href.replace(/\/+$/, '');
 }
 
 async function fetchNpmToDir(spec, { registry, subpath = '' }, stageDir, steps) {
@@ -627,16 +692,36 @@ async function fetchNpmToDir(spec, { registry, subpath = '' }, stageDir, steps) 
     const pkgJson = JSON.parse(pkgJsonRaw);
     const hasDeps = pkgJson.dependencies && Object.keys(pkgJson.dependencies).length > 0;
     if (hasDeps) {
-      const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-      await execFileAsync(
-        npmBin,
-        ['install', '--omit=dev', '--no-audit', '--no-fund', `--registry=${registryUrl}`],
-        {
-          cwd: resolved.pluginRoot,
-          timeout: 180_000,
-          shell: process.platform === 'win32',
-        },
-      );
+      const npmEnv = { ...process.env };
+      for (const key of Object.keys(npmEnv)) {
+        if (key.toLowerCase() === 'npm_config_registry') {
+          delete npmEnv[key];
+        }
+      }
+      npmEnv.npm_config_registry = registryUrl;
+
+      if (process.platform === 'win32') {
+        await execFileAsync(
+          process.env.ComSpec || 'cmd.exe',
+          ['/d', '/s', '/c', 'npm.cmd install --omit=dev --no-audit --no-fund'],
+          {
+            cwd: resolved.pluginRoot,
+            timeout: 180_000,
+            env: npmEnv,
+            windowsHide: true,
+          },
+        );
+      } else {
+        await execFileAsync(
+          'npm',
+          ['install', '--omit=dev', '--no-audit', '--no-fund'],
+          {
+            cwd: resolved.pluginRoot,
+            timeout: 180_000,
+            env: npmEnv,
+          },
+        );
+      }
       steps.push({
         phase: 'deps',
         status: 'ok',
@@ -689,6 +774,30 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function isPathEqualOrInside(childPath, parentPath) {
+  const norm = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+  const child = norm(childPath);
+  const parent = norm(parentPath);
+  return child === parent || child.startsWith(parent + path.sep);
+}
+
+async function resolveRealAllowMissing(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const tail = [];
+  let cur = resolved;
+  while (true) {
+    try {
+      const real = await fs.realpath(cur);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return resolved;
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
 async function pathExists(p) {
   try {
     await fs.lstat(p);
@@ -698,11 +807,13 @@ async function pathExists(p) {
   }
 }
 
-async function resolveExistingEnabledState(dirName, destPath) {
-  const overrides = await readEnabledOverrides();
-  const override = Object.hasOwn(overrides, dirName) ? overrides[dirName] : undefined;
-  if (override && typeof override.enabled === 'boolean') {
-    return { enabled: override.enabled, hasOverride: true };
+async function resolveExistingEnabledState(dirName, destPath, { scope = 'global' } = {}) {
+  if (scope === 'global') {
+    const overrides = await readEnabledOverrides();
+    const override = Object.hasOwn(overrides, dirName) ? overrides[dirName] : undefined;
+    if (override && typeof override.enabled === 'boolean') {
+      return { enabled: override.enabled, hasOverride: true };
+    }
   }
   try {
     const manifestPath = await findManifestPath(destPath);
@@ -770,7 +881,7 @@ function createLockError(
   dirName,
   code,
   err,
-  { alreadyDisabled = false, failedPath = '', destPath = '' } = {},
+  { alreadyDisabled = false, hotDisableAttempted = false, failedPath = '', destPath = '' } = {},
 ) {
   const customizationUri = `customization://${dirName}`;
   const rawMsg = err instanceof Error ? err.message : String(err);
@@ -780,9 +891,14 @@ function createLockError(
     err && typeof err === 'object' ? err.path : '',
   ]);
   const relDetail = rel ? ` at "${rel}"` : '';
-  const message = alreadyDisabled
-    ? `Failed to update disabled plugin "${dirName}" because files are locked (${code})${relDetail} by Antigravity or another process. Restart Antigravity or close the process holding the files, then retry: ${rawMsg}`
-    : `Failed to replace existing plugin directory "${dirName}" because files are locked (${code}). Disable "${dirName}" in Antigravity Customizations (${customizationUri}) first so its running MCP servers or sidecars stop, then retry: ${rawMsg}`;
+  let message;
+  if (alreadyDisabled) {
+    message = `Failed to update disabled plugin "${dirName}" because files are locked (${code})${relDetail} by Antigravity or another process. Restart Antigravity or close the process holding the files, then retry: ${rawMsg}`;
+  } else if (hotDisableAttempted) {
+    message = `Failed to replace plugin "${dirName}" because files remained locked (${code})${relDetail} even after disabling it for hot-reload in Antigravity Customizations (${customizationUri}). Close any process holding the files or restart Antigravity, then retry: ${rawMsg}`;
+  } else {
+    message = `Failed to replace existing plugin directory "${dirName}" because files are locked (${code})${relDetail}. Disable "${dirName}" in Antigravity Customizations (${customizationUri}) first so its running MCP servers or sidecars stop, then retry: ${rawMsg}`;
+  }
 
   const lockErr = new Error(message);
   lockErr.code = code;
@@ -883,6 +999,65 @@ function normalizeEntryKey(name) {
   return process.platform === 'win32' ? name.toLowerCase() : name;
 }
 
+async function filesAreIdentical(srcPath, destPath) {
+  try {
+    const [srcStat, destStat] = await Promise.all([fs.stat(srcPath), fs.stat(destPath)]);
+    if (!srcStat.isFile() || !destStat.isFile() || srcStat.size !== destStat.size) {
+      return false;
+    }
+    if (srcStat.size === 0) return true;
+    if (srcStat.size <= 4 * 1024 * 1024) {
+      const [srcBuf, destBuf] = await Promise.all([fs.readFile(srcPath), fs.readFile(destPath)]);
+      return srcBuf.equals(destBuf);
+    }
+    const [srcHandle, destHandle] = await Promise.all([fs.open(srcPath, 'r'), fs.open(destPath, 'r')]);
+    try {
+      const chunkSize = 64 * 1024;
+      const srcChunk = Buffer.allocUnsafe(chunkSize);
+      const destChunk = Buffer.allocUnsafe(chunkSize);
+      let pos = 0;
+      while (pos < srcStat.size) {
+        const len = Math.min(chunkSize, srcStat.size - pos);
+        const [r1, r2] = await Promise.all([
+          srcHandle.read(srcChunk, 0, len, pos),
+          destHandle.read(destChunk, 0, len, pos),
+        ]);
+        if (r1.bytesRead !== r2.bytesRead || r1.bytesRead === 0) return false;
+        if (!srcChunk.subarray(0, r1.bytesRead).equals(destChunk.subarray(0, r2.bytesRead))) {
+          return false;
+        }
+        pos += r1.bytesRead;
+      }
+      return true;
+    } finally {
+      await Promise.all([srcHandle.close().catch(() => {}), destHandle.close().catch(() => {})]);
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function resolveBackupTarget(resolvedTargetRoot, dirName) {
+  const backupName = `${dirName}.backup-${Date.now()}-${process.pid}-${Math.random().toString(16).slice(2, 8)}`;
+  const parentDir = path.dirname(resolvedTargetRoot);
+  if (parentDir && parentDir !== resolvedTargetRoot) {
+    const externalBackupRoot = path.join(parentDir, '.agy-plugin-backups');
+    try {
+      await fs.mkdir(externalBackupRoot, { recursive: true });
+      return {
+        candidateBackupPath: path.join(externalBackupRoot, backupName),
+        externalBackupRoot,
+      };
+    } catch {
+      // Fall back to hidden sibling inside resolvedTargetRoot if parent is not writable
+    }
+  }
+  return {
+    candidateBackupPath: path.join(resolvedTargetRoot, `.${backupName}`),
+    externalBackupRoot: '',
+  };
+}
+
 /**
  * Synchronize `srcDir` into an existing `destDir` in-place without renaming or
  * removing `destDir` itself. Handles Windows directory-watcher handles (e.g.
@@ -893,7 +1068,13 @@ function normalizeEntryKey(name) {
 async function synchronizeDirInPlace(
   srcDir,
   destDir,
-  { skipNames = SKIP_COPY_NAMES, bestEffort = false, retainedEmptyDirs = null } = {},
+  {
+    skipNames = SKIP_COPY_NAMES,
+    bestEffort = false,
+    retainedEmptyDirs = null,
+    retries = 4,
+    delayMs = 80,
+  } = {},
 ) {
   const runOp = async (op) => {
     if (!bestEffort) return op();
@@ -922,23 +1103,56 @@ async function synchronizeDirInPlace(
 
       if (entry.isDirectory()) {
         if (destStat && (!destStat.isDirectory() || destStat.isSymbolicLink())) {
-          await runOp(() => removeEntryWithRetry(destPath));
+          await runOp(() => removeEntryWithRetry(destPath, { retries, delayMs }));
         }
         await copyPhase(srcPath, destPath);
       } else if (entry.isSymbolicLink()) {
         if (destStat) {
-          await runOp(() => removeEntryWithRetry(destPath));
+          await runOp(() => removeEntryWithRetry(destPath, { retries, delayMs }));
         }
         await runOp(async () => {
           const target = await fs.readlink(srcPath);
-          await withFileOpRetry(() => fs.symlink(target, destPath), { targetPath: destPath });
+          const targetStat = await fs.stat(srcPath).catch(() => null);
+          const linkType = targetStat?.isDirectory()
+            ? process.platform === 'win32'
+              ? 'junction'
+              : 'dir'
+            : undefined;
+          await withFileOpRetry(() => fs.symlink(target, destPath, linkType), {
+            targetPath: destPath,
+            retries,
+            delayMs,
+          });
         });
       } else if (entry.isFile()) {
         if (destStat && (destStat.isDirectory() || destStat.isSymbolicLink())) {
-          await runOp(() => removeEntryWithRetry(destPath));
+          await runOp(() => removeEntryWithRetry(destPath, { retries, delayMs }));
         }
         await runOp(() =>
-          withFileOpRetry(() => fs.copyFile(srcPath, destPath), { targetPath: destPath }),
+          withFileOpRetry(
+            async () => {
+              try {
+                await fs.copyFile(srcPath, destPath);
+              } catch (copyErr) {
+                const code = copyErr && typeof copyErr === 'object' ? copyErr.code : '';
+                if (
+                  RETRYABLE_RM_CODES.has(code) &&
+                  destStat &&
+                  destStat.isFile() &&
+                  NATIVE_BINARY_EXTS.has(path.extname(destPath).toLowerCase()) &&
+                  (await filesAreIdentical(srcPath, destPath))
+                ) {
+                  return;
+                }
+                throw copyErr;
+              }
+              if (process.platform !== 'win32') {
+                const srcStat = await fs.stat(srcPath);
+                await fs.chmod(destPath, srcStat.mode & 0o777);
+              }
+            },
+            { targetPath: destPath, retries, delayMs },
+          ),
         );
       }
     }
@@ -987,7 +1201,11 @@ async function synchronizeDirInPlace(
       // Obsolete entry in destDir
       if (destEntry.isSymbolicLink() || !destEntry.isDirectory()) {
         await runOp(() =>
-          withFileOpRetry(() => fs.unlink(destChild), { targetPath: destChild }),
+          withFileOpRetry(() => fs.unlink(destChild), {
+            targetPath: destChild,
+            retries,
+            delayMs,
+          }),
         );
       } else {
         // Recursively prune all files and nested dirs deepest-first
@@ -996,8 +1214,8 @@ async function synchronizeDirInPlace(
           try {
             await withFileOpRetry(() => fs.rmdir(destChild), {
               targetPath: destChild,
-              retries: 2,
-              delayMs: 60,
+              retries: Math.min(retries, 2),
+              delayMs: Math.min(delayMs, 60),
             });
           } catch (err) {
             const code = err && typeof err === 'object' ? err.code : '';
@@ -1032,6 +1250,8 @@ async function prepareExistingForReplaceWithRetry(
     moveExistingToBackup = null,
     backupPath = '',
     alreadyDisabled = false,
+    hotDisableAttempted = false,
+    allowExdevFallback = false,
   } = {},
 ) {
   const maxAttempts = Math.max(1, Number(retries) + 1);
@@ -1055,11 +1275,34 @@ async function prepareExistingForReplaceWithRetry(
       return { backupPath };
     } catch (err) {
       const code = err && typeof err === 'object' ? err.code : '';
+      if (code === 'EXDEV') {
+        if (allowExdevFallback && backupPath) {
+          try {
+            await copyDirFiltered(destPath, backupPath, { skipNames: new Set() });
+            await removePathSafe(destPath);
+            return { backupPath };
+          } catch (exdevErr) {
+            await removePathSafe(backupPath).catch(() => {});
+            const exCode = exdevErr && typeof exdevErr === 'object' ? exdevErr.code : '';
+            if (RETRYABLE_RM_CODES.has(exCode)) {
+              throw createLockError(path.basename(destPath), exCode, exdevErr, {
+                alreadyDisabled,
+                hotDisableAttempted,
+                failedPath: exdevErr.path || '',
+                destPath,
+              });
+            }
+            throw exdevErr;
+          }
+        }
+        throw err;
+      }
       const canRetry = RETRYABLE_RM_CODES.has(code) && attempt < maxAttempts;
       if (!canRetry) {
         if (RETRYABLE_RM_CODES.has(code)) {
           throw createLockError(path.basename(destPath), code, err, {
             alreadyDisabled,
+            hotDisableAttempted,
             destPath,
           });
         }
@@ -1085,6 +1328,9 @@ export async function installPlugin({
   targetDirName = '',
   overwrite = false,
   installRegistry = null,
+  hotReload = true,
+  disableSettleMs = DEFAULT_DISABLE_SETTLE_MS,
+  writeConfig = null,
   removeRetries = DEFAULT_REPLACE_RETRIES,
   removeRetryDelayMs = DEFAULT_REPLACE_RETRY_DELAY_MS,
   removeTarget = null,
@@ -1163,9 +1409,12 @@ export async function installPlugin({
           ? parsed.packageName
           : path.basename(parsed.localPath);
 
-    const dirName = sanitizePluginDirName(
-      targetDirName || validation.manifest?.name || fallbackName,
-    );
+    const rawDirCandidate = targetDirName || validation.manifest?.name || fallbackName;
+    if (typeof rawDirCandidate === 'string' && rawDirCandidate.trim().toLowerCase() === '__proto__') {
+      validatePluginDirName('__proto__');
+    }
+    const dirName = sanitizePluginDirName(rawDirCandidate);
+    validatePluginDirName(dirName);
 
     const resolvedTargetRoot = path.resolve(targetRoot);
     const destPath = path.resolve(resolvedTargetRoot, dirName);
@@ -1173,23 +1422,59 @@ export async function installPlugin({
       throw new Error('Security violation: computed destination escapes plugins directory.');
     }
 
-    // Prevent self-copying onto the exact same directory
-    const sameLogicalDest =
-      process.platform === 'win32'
-        ? path.resolve(sourcePluginRoot).toLowerCase() === destPath.toLowerCase()
-        : path.resolve(sourcePluginRoot) === destPath;
-    if (sameLogicalDest) {
-      throw new Error('Source directory is already the target installation directory.');
-    }
+    return await withTargetLock({ scope, dirName, workspacePath }, async () => {
+      let existingStat = null;
+      try {
+        existingStat = await fs.lstat(destPath);
+      } catch {
+        existingStat = null;
+      }
 
-    await fs.mkdir(resolvedTargetRoot, { recursive: true });
+      // Prevent self-copying onto the exact same directory or symlink/nested alias
+      const realSource = await fs.realpath(sourcePluginRoot).catch(() => path.resolve(sourcePluginRoot));
+      const realDestParent = await resolveRealAllowMissing(resolvedTargetRoot);
+      const logicalDest = path.resolve(destPath);
+      const realDest =
+        existingStat && !existingStat.isSymbolicLink()
+          ? await fs.realpath(destPath).catch(() => path.join(realDestParent, dirName))
+          : path.join(realDestParent, dirName);
 
-    let existingStat = null;
-    try {
-      existingStat = await fs.lstat(destPath);
-    } catch {
-      existingStat = null;
-    }
+      const sourceLinksIntoDest = await (async () => {
+        try {
+          const sStat = await fs.lstat(sourcePluginRoot);
+          if (sStat.isSymbolicLink()) {
+            const target = await fs.readlink(sourcePluginRoot);
+            const resolvedLink = path.resolve(path.dirname(sourcePluginRoot), target);
+            if (isPathEqualOrInside(resolvedLink, logicalDest) || isPathEqualOrInside(resolvedLink, realDest)) {
+              return true;
+            }
+          }
+        } catch {
+          // Ignore
+        }
+        return false;
+      })();
+
+      const destIsSymlinkToExternalSource =
+        Boolean(existingStat?.isSymbolicLink()) &&
+        !isPathEqualOrInside(logicalDest, realSource) &&
+        !isPathEqualOrInside(realSource, logicalDest) &&
+        !sourceLinksIntoDest;
+
+      const sameOrNestedDest =
+        isPathEqualOrInside(logicalDest, sourcePluginRoot) ||
+        isPathEqualOrInside(sourcePluginRoot, logicalDest) ||
+        sourceLinksIntoDest ||
+        (!destIsSymlinkToExternalSource &&
+          ((await isSamePath(sourcePluginRoot, destPath)) ||
+            isPathEqualOrInside(realDest, realSource) ||
+            isPathEqualOrInside(realSource, realDest)));
+
+      if (sameOrNestedDest) {
+        throw new Error('Source directory is already the target installation directory.');
+      }
+
+      await fs.mkdir(resolvedTargetRoot, { recursive: true });
 
     let finalEnabled = validation.manifest?.disabled !== true;
     let removedExisting = false;
@@ -1202,6 +1487,7 @@ export async function installPlugin({
       ? await fs.readlink(destPath).catch(() => null)
       : null;
     let existingEnabledState = null;
+    let hotReloadSession = null;
 
     if (existingStat) {
       if (!overwrite) {
@@ -1214,36 +1500,73 @@ export async function installPlugin({
       }
 
       if (await isSamePath(destPath, pluginRoot)) {
+        const customizationUri = `customization://${dirName}`;
         const selfErr = new Error(
           'Cannot update Plugin Installer from inside its own running MCP server. Use "npm run install:local" or update via Antigravity CLI.',
         );
         selfErr.code = 'SELF_UPDATE_BLOCKED';
+        selfErr.customizationUri = customizationUri;
+        selfErr.existingDir = dirName;
+        selfErr.hotReload = buildHotReloadResult({
+          dirName,
+          supported: false,
+          attempted: false,
+          succeeded: false,
+          reloaded: false,
+          fallbackUsed: true,
+          manualActionRequired: true,
+          method: 'manual-fallback',
+          previousEnabled: null,
+          restoredEnabled: null,
+          reason: 'self-update-blocked',
+          customizationUri,
+        });
         throw selfErr;
       }
 
-      existingEnabledState = await resolveExistingEnabledState(dirName, destPath);
+      existingEnabledState = await resolveExistingEnabledState(dirName, destPath, { scope });
+      hotReloadSession = await beginHotReloadUpdate({
+        dirName,
+        scope,
+        isSelfUpdate: false,
+        hotReload,
+        existingEnabled: scope === 'global' ? existingEnabledState.enabled : null,
+        disableSettleMs,
+        writeConfig,
+      });
+      if (hotReloadSession.hotDisabled) {
+        steps.push({
+          phase: 'hot-reload',
+          status: 'ok',
+          message: `Temporarily disabled "${dirName}" in config.json to release active plugin handles for hot-update.`,
+        });
+      }
     }
 
     const effectiveMode = parsed.type === 'local' && mode === 'link' ? 'link' : 'copy';
-    const isAlreadyDisabled = Boolean(existingEnabledState && existingEnabledState.enabled === false);
-    const canFallbackInPlace =
+    const isOriginallyDisabled = Boolean(existingEnabledState && existingEnabledState.enabled === false);
+    const hotDisableAttempted = Boolean(hotReloadSession?.hotDisabled);
+    const isDisabledForReplace = isOriginallyDisabled || hotDisableAttempted;
+    const canFallbackInPlaceOnLock =
       Boolean(existingStat) &&
       existingStat.isDirectory() &&
       !existingStat.isSymbolicLink() &&
       effectiveMode === 'copy' &&
-      isAlreadyDisabled &&
       typeof removeTarget !== 'function';
+    const canFallbackInPlaceOnExdev = canFallbackInPlaceOnLock && isDisabledForReplace;
+    let externalBackupRoot = '';
 
     try {
       if (existingStat) {
-        const candidateBackupPath = path.join(
-          resolvedTargetRoot,
-          `.${dirName}.backup-${Date.now()}-${process.pid}-${Math.random().toString(16).slice(2, 8)}`,
-        );
-        const renameRetries = canFallbackInPlace
+        const backupTarget = await resolveBackupTarget(resolvedTargetRoot, dirName);
+        const candidateBackupPath = backupTarget.candidateBackupPath;
+        externalBackupRoot = backupTarget.externalBackupRoot;
+        const renameRetries = isOriginallyDisabled
           ? Math.min(removeRetries, DISABLED_RENAME_RETRIES)
-          : removeRetries;
-        const renameDelayMs = canFallbackInPlace
+          : hotDisableAttempted
+            ? Math.min(removeRetries, DEFAULT_REPLACE_RETRIES)
+            : removeRetries;
+        const renameDelayMs = isOriginallyDisabled
           ? Math.min(removeRetryDelayMs, DISABLED_RENAME_RETRY_DELAY_MS)
           : removeRetryDelayMs;
 
@@ -1257,7 +1580,9 @@ export async function installPlugin({
               removeTarget,
               moveExistingToBackup,
               backupPath: candidateBackupPath,
-              alreadyDisabled: isAlreadyDisabled,
+              alreadyDisabled: isOriginallyDisabled,
+              hotDisableAttempted,
+              allowExdevFallback: !canFallbackInPlaceOnExdev,
             },
           );
           removedExisting = true;
@@ -1274,9 +1599,12 @@ export async function installPlugin({
           });
         } catch (prepErr) {
           const prepCode = prepErr && typeof prepErr === 'object' ? prepErr.code : '';
-          if (canFallbackInPlace && prepErr?.locked && RETRYABLE_RM_CODES.has(prepCode)) {
+          const shouldFallbackInPlace =
+            (canFallbackInPlaceOnLock && prepErr?.locked && RETRYABLE_RM_CODES.has(prepCode)) ||
+            (canFallbackInPlaceOnExdev && prepCode === 'EXDEV');
+          if (shouldFallbackInPlace) {
             // Whole-directory rename is blocked (e.g. language_server.exe holding a
-            // directory watcher handle on Windows) while the plugin is already disabled.
+            // directory watcher handle or plugin child process holding cwd on Windows).
             // Back up to os.tmpdir() (outside plugins root) and synchronize files in-place.
             tmpBackupDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-plugin-backup-'));
             tmpBackupCopy = path.join(tmpBackupDir, 'backup');
@@ -1290,7 +1618,8 @@ export async function installPlugin({
               const cpCode = cpErr && typeof cpErr === 'object' ? cpErr.code : '';
               if (RETRYABLE_RM_CODES.has(cpCode)) {
                 throw createLockError(dirName, cpCode, cpErr, {
-                  alreadyDisabled: true,
+                  alreadyDisabled: isOriginallyDisabled,
+                  hotDisableAttempted,
                   failedPath: cpErr.path || '',
                   destPath,
                 });
@@ -1301,14 +1630,26 @@ export async function installPlugin({
             inPlaceBackupReady = true;
 
             const retainedEmptyDirs = [];
+            const syncRetries = hotDisableAttempted
+              ? Math.min(Math.max(Number(removeRetries) || 0, 0), 8)
+              : 4;
+            const syncDelayMs = hotDisableAttempted
+              ? Math.min(Math.max(Number(removeRetryDelayMs) || 0, 0), 150)
+              : 80;
             await synchronizeDirInPlace(sourcePluginRoot, destPath, {
               skipNames: SKIP_COPY_NAMES,
               retainedEmptyDirs,
+              retries: syncRetries,
+              delayMs: syncDelayMs,
             });
             steps.push({
               phase: 'replace',
               status: 'ok',
-              message: `Directory handle was watched/locked (${prepCode}); synchronized disabled plugin "${dirName}" in-place.`,
+              message: isOriginallyDisabled
+                ? `Directory handle was watched/locked (${prepCode}); synchronized disabled plugin "${dirName}" in-place.`
+                : hotDisableAttempted
+                  ? `Directory handle was watched/locked (${prepCode}); synchronized "${dirName}" in-place after hot-disable.`
+                  : `Directory handle was watched/locked (${prepCode}); synchronized "${dirName}" in-place.`,
             });
             if (retainedEmptyDirs.length > 0) {
               steps.push({
@@ -1355,7 +1696,7 @@ export async function installPlugin({
         subpath: parsed.subpath || subpath || '',
         mode: effectiveMode,
         scope,
-        workspacePath: scope === 'workspace' ? path.resolve(workspacePath) : '',
+        workspacePath: scope === 'workspace' ? expandHomePath(workspacePath) : '',
         installedAt: new Date().toISOString(),
       };
 
@@ -1363,11 +1704,89 @@ export async function installPlugin({
         await installRegistry.record(registryKey(scope, dirName, workspacePath), meta);
       }
 
-      const currentState = await resolveExistingEnabledState(dirName, destPath);
-      finalEnabled = currentState.enabled;
-
       if (backupPath && (await pathExists(backupPath))) {
         await removeBackupWithRetry(backupPath, steps);
+      }
+      if (externalBackupRoot) {
+        await fs.rmdir(externalBackupRoot).catch(() => {});
+      }
+
+      let hotReloadResult;
+      if (existingStat) {
+        const completion = await completeHotReloadUpdate(hotReloadSession, { usedInPlaceSync });
+        hotReloadResult = completion.hotReload;
+        if (hotReloadResult.reason === 'reenable-failed') {
+          finalEnabled = false;
+          steps.push({
+            phase: 'hot-reload',
+            status: 'warn',
+            message: hotReloadResult.manualHint,
+          });
+        } else if (hotReloadResult.reloaded) {
+          finalEnabled = hotReloadResult.restoredEnabled ?? true;
+          steps.push({
+            phase: 'hot-reload',
+            status: 'ok',
+            message: usedInPlaceSync
+              ? `Re-enabled "${dirName}" in config.json after in-place sync to trigger Antigravity hot-reload.`
+              : `Re-enabled "${dirName}" in config.json to trigger Antigravity hot-reload.`,
+          });
+        } else if (hotReloadResult.manualActionRequired) {
+          const currentState = await resolveExistingEnabledState(dirName, destPath, { scope });
+          finalEnabled = currentState.enabled;
+          steps.push({
+            phase: 'hot-reload',
+            status: 'warn',
+            message: hotReloadResult.manualHint,
+          });
+        } else {
+          const currentState = await resolveExistingEnabledState(dirName, destPath, { scope });
+          finalEnabled = currentState.enabled;
+          if (finalEnabled) {
+            hotReloadResult = buildHotReloadResult({
+              dirName,
+              supported: true,
+              attempted: false,
+              succeeded: true,
+              reloaded: false,
+              fallbackUsed: Boolean(usedInPlaceSync),
+              manualActionRequired: false,
+              method: 'none',
+              previousEnabled: false,
+              restoredEnabled: true,
+              reason: 'ok',
+            });
+            steps.push({
+              phase: 'hot-reload',
+              status: 'ok',
+              message: `Updated "${dirName}"; updated manifest no longer sets disabled: true, so effective state is now enabled.`,
+            });
+          } else {
+            steps.push({
+              phase: 'hot-reload',
+              status: 'ok',
+              message: existingEnabledState?.hasOverride
+                ? `Kept disabled plugin "${dirName}" disabled in config.json.`
+                : `Updated disabled plugin "${dirName}" in place; it remains disabled via plugin.json.`,
+            });
+          }
+        }
+      } else {
+        const currentState = await resolveExistingEnabledState(dirName, destPath, { scope });
+        finalEnabled = currentState.enabled;
+        hotReloadResult = buildHotReloadResult({
+          dirName,
+          supported: scope === 'global',
+          attempted: false,
+          succeeded: true,
+          reloaded: false,
+          fallbackUsed: false,
+          manualActionRequired: false,
+          method: 'none',
+          previousEnabled: null,
+          restoredEnabled: scope === 'global' ? finalEnabled : null,
+          reason: 'fresh-install',
+        });
       }
 
       return {
@@ -1375,6 +1794,7 @@ export async function installPlugin({
         overwrote: Boolean(existingStat),
         replacementMode: usedInPlaceSync ? 'in-place' : existingStat ? 'replace' : 'fresh',
         enabled: finalEnabled,
+        hotReload: hotReloadResult,
         plugin: {
           dir: dirName,
           customizationUri: `customization://${dirName}`,
@@ -1394,6 +1814,7 @@ export async function installPlugin({
       };
     } catch (err) {
       let cleanupOk = true;
+      let thrownErr = err;
 
       if (usedInPlaceSync) {
         if (inPlaceBackupReady && tmpBackupCopy && (await pathExists(tmpBackupCopy))) {
@@ -1404,8 +1825,9 @@ export async function installPlugin({
         }
         const errCode = err && typeof err === 'object' ? err.code : '';
         if (!err?.locked && RETRYABLE_RM_CODES.has(errCode)) {
-          throw createLockError(dirName, errCode, err, {
-            alreadyDisabled: true,
+          thrownErr = createLockError(dirName, errCode, err, {
+            alreadyDisabled: isOriginallyDisabled,
+            hotDisableAttempted,
             failedPath: (err && typeof err === 'object' ? err.dest || err.path : '') || '',
             destPath,
           });
@@ -1420,7 +1842,7 @@ export async function installPlugin({
         }
         if (cleanupOk && !(await pathExists(destPath))) {
           try {
-            await renameWithRetry(backupPath, destPath);
+            await moveDirCrossDeviceSafe(backupPath, destPath);
           } catch {
             // Rollback failed; original error is rethrown below
           }
@@ -1447,11 +1869,20 @@ export async function installPlugin({
         }
       }
 
-      throw err;
+      if (existingStat) {
+        await rollbackHotReloadUpdate(hotReloadSession, thrownErr);
+      }
+      if (externalBackupRoot) {
+        await fs.rmdir(externalBackupRoot).catch(() => {});
+      }
+
+      throw thrownErr;
     }
+    });
   } finally {
     await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
     if (tmpBackupDir) {
+      await clearReadOnlyRecursive(tmpBackupDir).catch(() => {});
       await fs.rm(tmpBackupDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
     }
   }

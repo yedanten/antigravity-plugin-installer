@@ -1,16 +1,29 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
 import http from 'node:http';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
+
+const execFileAsync = promisify(execFile);
 
 /**
  * Build an in-memory .tar.gz buffer using pure Node zlib (ustar format).
  */
 export function buildTarGz(entries) {
   const blocks = [];
-  for (const { name, content } of entries) {
+  for (const { name, content, mode } of entries) {
     const data = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
     const header = Buffer.alloc(512, 0);
     header.write(name, 0, Math.min(100, Buffer.byteLength(name)), 'utf8');
-    header.write('0000644\0', 100, 8, 'ascii');
+    let tarMode = '0000644\0';
+    if (typeof mode === 'number') {
+      tarMode = `${(mode & 0o7777).toString(8).padStart(7, '0')}\0`;
+    } else if (typeof mode === 'string' && mode) {
+      tarMode = mode.endsWith('\0') ? mode : `${mode.padStart(7, '0')}\0`;
+    }
+    header.write(tarMode.slice(0, 8), 100, 8, 'ascii');
     header.write('0000000\0', 108, 8, 'ascii');
     header.write('0000000\0', 116, 8, 'ascii');
     header.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
@@ -145,6 +158,85 @@ export async function startMockNpmRegistry({ packages = {}, failWithStatus = nul
     close() {
       return new Promise((resolve) => {
         server.close(() => resolve());
+      });
+    },
+  };
+}
+
+/**
+ * Create an offline bare git repo under `sandboxRoot/git-remotes/<owner>/<repo>.git`
+ * and configure `<homeDir>/.gitconfig` to rewrite `https://github.com/<owner>/` -> `file://.../`.
+ */
+export async function createOfflineGitHubRepo({
+  rootDir,
+  homeDir,
+  owner = 'e2e-org',
+  repo = 'gh-plugin',
+  branch = 'main',
+  env = process.env,
+  writeWorktree,
+}) {
+  const remoteBase = path.join(rootDir, 'git-remotes', owner);
+  const bareDir = path.join(remoteBase, `${repo}.git`);
+  const workDir = path.join(rootDir, 'git-worktrees', `${owner}-${repo}`);
+
+  await fs.mkdir(remoteBase, { recursive: true });
+  await fs.mkdir(workDir, { recursive: true });
+
+  await execFileAsync('git', ['init', '--bare', bareDir], { env, windowsHide: true });
+  await execFileAsync('git', ['init', '-b', branch, workDir], { env, windowsHide: true });
+  await execFileAsync('git', ['config', 'user.name', 'E2E Bot'], { cwd: workDir, env, windowsHide: true });
+  await execFileAsync('git', ['config', 'user.email', 'e2e@example.invalid'], {
+    cwd: workDir,
+    env,
+    windowsHide: true,
+  });
+
+  if (typeof writeWorktree === 'function') {
+    await writeWorktree(workDir);
+  }
+
+  await execFileAsync('git', ['add', '-A'], { cwd: workDir, env, windowsHide: true });
+  await execFileAsync('git', ['commit', '-m', 'Initial commit'], {
+    cwd: workDir,
+    env,
+    windowsHide: true,
+  });
+  await execFileAsync('git', ['remote', 'add', 'origin', bareDir], {
+    cwd: workDir,
+    env,
+    windowsHide: true,
+  });
+  await execFileAsync('git', ['push', '-u', 'origin', branch], {
+    cwd: workDir,
+    env,
+    windowsHide: true,
+  });
+
+  const remoteBaseUrl = `${pathToFileURL(remoteBase).href.replace(/\/+$/, '')}/`;
+  const gitConfigPath = path.join(homeDir, '.gitconfig');
+  const existingGitConfig = await fs.readFile(gitConfigPath, 'utf8').catch(() => '');
+  const insteadOfBlock = `[url "${remoteBaseUrl}"]\n\tinsteadOf = https://github.com/${owner}/\n`;
+  if (!existingGitConfig.includes(insteadOfBlock)) {
+    await fs.writeFile(gitConfigPath, `${existingGitConfig}\n${insteadOfBlock}`, 'utf8');
+  }
+
+  return {
+    githubUrl: `https://github.com/${owner}/${repo}`,
+    bareDir,
+    workDir,
+    async commitAndPush(updateFn, message = 'Update commit') {
+      await updateFn(workDir);
+      await execFileAsync('git', ['add', '-A'], { cwd: workDir, env, windowsHide: true });
+      await execFileAsync('git', ['commit', '-m', message], {
+        cwd: workDir,
+        env,
+        windowsHide: true,
+      });
+      await execFileAsync('git', ['push', 'origin', branch], {
+        cwd: workDir,
+        env,
+        windowsHide: true,
       });
     },
   };

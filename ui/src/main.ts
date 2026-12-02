@@ -4,8 +4,9 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import './styles.css';
-import { detectLocale, getMessages } from './i18n';
+import { detectLocale, getMessages, type Messages } from './i18n';
 import type {
+  HotReloadResult,
   InstallResultPayload,
   InstallScope,
   InstallToolResponse,
@@ -52,10 +53,11 @@ interface AppState {
   search: string;
   expandedIds: Set<string>;
   manageGuideId: string | null;
+  fallbackById: Record<string, { hotReload?: HotReloadResult | null; errorText?: string }>;
   canSendMessage: boolean;
   confirmUninstallId: string | null;
   busyPluginId: string | null;
-  toast: { type: 'success' | 'error'; text: string } | null;
+  toast: { type: 'success' | 'error' | 'warning'; text: string } | null;
   modal: ModalState;
 }
 
@@ -73,6 +75,7 @@ const state: AppState = {
   search: '',
   expandedIds: new Set(),
   manageGuideId: null,
+  fallbackById: {},
   canSendMessage: false,
   confirmUninstallId: null,
   busyPluginId: null,
@@ -130,13 +133,80 @@ function formatLockedError(baseMessage: string, code?: string, detail?: string):
   return baseMessage;
 }
 
-function showToast(type: 'success' | 'error', text: string) {
+function showToast(type: 'success' | 'error' | 'warning', text: string) {
   state.toast = { type, text };
   if (toastTimer !== null) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
+    toastTimer = null;
     state.toast = null;
     render();
   }, 5000);
+}
+
+function getHotReloadFallbackText(
+  hr: HotReloadResult | null | undefined,
+  t: Messages,
+  locale: Locale,
+  fallbackError?: string,
+): string {
+  const mappedByReason: Partial<Record<HotReloadResult['reason'], string>> = {
+    'workspace-scope': t.hotReloadReasonWorkspace,
+    'builtin-scope': t.hotReloadReasonBuiltin,
+    'config-corrupt': t.hotReloadReasonConfigCorrupt,
+    'config-unwritable': t.hotReloadReasonConfigUnwritable,
+    'reenable-failed': t.hotReloadReasonReenableFailed,
+    'self-update-blocked': t.hotReloadReasonSelfUpdate,
+    'hot-reload-disabled': t.hotReloadReasonDisabled,
+    'locked-after-disable': t.hotReloadReasonLocked,
+    'update-failed': t.hotReloadReasonUpdateFailed,
+  };
+  const localized = hr?.reason ? mappedByReason[hr.reason] : undefined;
+  if (locale === 'en' && hr?.manualHint) {
+    return hr.manualHint;
+  }
+  return localized || hr?.manualHint || fallbackError || t.updateManualFallbackHint;
+}
+
+function notifyInstallOutcome(
+  install: InstallResultPayload,
+  wasOverwrite: boolean,
+  options: { openGuideOnFallback?: boolean; pluginId?: string } = {},
+) {
+  const t = getMessages(state.locale);
+  const pluginId = options.pluginId || `${install.plugin.scope}:${install.plugin.dir}`;
+  const hr = install.hotReload;
+
+  if (!wasOverwrite) {
+    delete state.fallbackById[pluginId];
+    showToast('success', `${t.toastInstalled}: ${install.plugin.displayName}`);
+    return;
+  }
+
+  if (hr?.manualActionRequired) {
+    state.fallbackById[pluginId] = { hotReload: hr };
+    if (options.openGuideOnFallback) {
+      state.manageGuideId = pluginId;
+    }
+    showToast('warning', `${t.toastUpdatedManualFallback}: ${install.plugin.displayName}`);
+    return;
+  }
+
+  delete state.fallbackById[pluginId];
+  if (state.manageGuideId === pluginId) {
+    state.manageGuideId = null;
+  }
+
+  if (hr?.reloaded) {
+    showToast('success', `${t.toastHotReloaded}: ${install.plugin.displayName}`);
+    return;
+  }
+
+  if (hr?.reason === 'originally-disabled' && install.enabled !== true) {
+    showToast('success', `${t.toastUpdatedDisabled}: ${install.plugin.displayName}`);
+    return;
+  }
+
+  showToast('success', `${t.toastUpdated}: ${install.plugin.displayName}`);
 }
 
 /**
@@ -226,9 +296,20 @@ async function refreshInventory() {
 
 function openModal(initialSource = '') {
   state.modal = {
-    ...state.modal,
     open: true,
-    source: initialSource || state.modal.source,
+    source: initialSource,
+    sourceType: 'auto',
+    registryPreset: 'official',
+    customRegistry: '',
+    ref: '',
+    subpath: '',
+    localMode: 'copy',
+    scope: 'global',
+    workspacePath: state.workspacePath || '',
+    targetDirName: '',
+    overwrite: false,
+    showGuide: state.modal.showGuide,
+    showAdvanced: false,
     submitting: false,
     error: null,
     errorCode: null,
@@ -304,27 +385,41 @@ async function submitInstall(forceOverwrite = false) {
     m.submitting = false;
     if (sc?.ok && sc.install) {
       m.success = sc.install;
+      if (args.scope === 'workspace' && typeof args.workspacePath === 'string' && args.workspacePath.trim()) {
+        state.workspacePath = sc.inventory?.workspacePath || args.workspacePath.trim();
+      }
       if (sc.inventory) {
         applyInventory(sc.inventory);
       }
-      const msg = getMessages(state.locale);
+      if (args.scope !== 'workspace' && state.workspacePath) {
+        await refreshInventory();
+      }
       const overwroteExisting = sc.install.overwrote ?? Boolean(args.overwrite);
-      const toastLabel = overwroteExisting ? msg.toastUpdated : msg.toastInstalled;
-      showToast('success', `${toastLabel}: ${sc.install.plugin.displayName}`);
+      notifyInstallOutcome(sc.install, overwroteExisting, { openGuideOnFallback: false });
     } else {
       const msg = getMessages(state.locale);
       const isLocked = sc?.locked === true;
       const isAlreadyDisabled = Boolean(sc?.alreadyDisabled);
-      m.error =
-        sc?.code === 'SELF_UPDATE_BLOCKED'
-          ? msg.errSelfUpdate
-          : isLocked
-            ? formatLockedError(
-                isAlreadyDisabled ? msg.errFilesLockedDisabled : msg.errFilesLocked,
-                sc?.code,
-                sc?.error,
-              )
-            : sc?.error || 'Installation failed.';
+      const hotDisableAttempted =
+        sc?.hotReload?.attempted === true || sc?.hotReload?.reason === 'locked-after-disable';
+      if (sc?.code === 'SELF_UPDATE_BLOCKED') {
+        m.error = msg.errSelfUpdate;
+      } else if (isLocked) {
+        const baseMsg = isAlreadyDisabled
+          ? msg.errFilesLockedDisabled
+          : hotDisableAttempted
+            ? msg.errFilesLockedAfterHotDisable
+            : msg.errFilesLocked;
+        m.error = formatLockedError(baseMsg, sc?.code, sc?.error);
+      } else if (sc?.hotReload?.manualActionRequired) {
+        const fallbackDetail = getHotReloadFallbackText(sc.hotReload, msg, state.locale, sc?.error);
+        m.error =
+          sc?.error && !sc.error.includes(fallbackDetail)
+            ? `${sc.error}\n${fallbackDetail}`
+            : fallbackDetail;
+      } else {
+        m.error = sc?.error || 'Installation failed.';
+      }
       m.errorCode = sc?.code || 'INSTALL_FAILED';
     }
   } catch (err) {
@@ -348,7 +443,10 @@ async function handleUninstall(plugin: PluginItem) {
       arguments: {
         dir: plugin.dir,
         scope: plugin.scope === 'workspace' ? 'workspace' : 'global',
-        workspacePath: state.workspacePath,
+        workspacePath:
+          plugin.scope === 'workspace'
+            ? plugin.installMeta?.workspacePath || state.workspacePath
+            : state.workspacePath,
       },
     });
     const sc = res.structuredContent as
@@ -385,33 +483,62 @@ async function handleReinstall(plugin: PluginItem) {
       arguments: {
         dir: plugin.dir,
         scope: plugin.scope === 'workspace' ? 'workspace' : 'global',
-        workspacePath: state.workspacePath,
+        workspacePath:
+          plugin.scope === 'workspace'
+            ? plugin.installMeta?.workspacePath || state.workspacePath
+            : state.workspacePath,
       },
     });
     const sc = res.structuredContent as InstallToolResponse | undefined;
     const t = getMessages(state.locale);
     if (sc?.ok) {
       if (sc.inventory) applyInventory(sc.inventory);
-      showToast('success', `${t.toastUpdated}: ${plugin.displayName}`);
+      if (sc.install) {
+        notifyInstallOutcome(sc.install, true, { openGuideOnFallback: true, pluginId: plugin.id });
+      } else {
+        delete state.fallbackById[plugin.id];
+        if (state.manageGuideId === plugin.id) {
+          state.manageGuideId = null;
+        }
+        showToast('success', `${t.toastUpdated}: ${plugin.displayName}`);
+      }
     } else {
       const isLocked = sc?.locked === true;
       const isAlreadyDisabled =
         typeof sc?.alreadyDisabled === 'boolean' ? sc.alreadyDisabled : plugin.enabled === false;
-      if (isLocked && !isAlreadyDisabled) {
+      const hotDisableAttempted =
+        sc?.hotReload?.attempted === true || sc?.hotReload?.reason === 'locked-after-disable';
+      const shouldOpenGuide =
+        (isLocked && !isAlreadyDisabled) ||
+        sc?.code === 'SELF_UPDATE_BLOCKED' ||
+        (Boolean(sc?.hotReload?.manualActionRequired) && !(isLocked && isAlreadyDisabled));
+      if (shouldOpenGuide) {
+        state.fallbackById[plugin.id] = {
+          hotReload: sc?.hotReload,
+          errorText: sc?.error,
+        };
         state.manageGuideId = plugin.id;
       }
-      showToast(
-        'error',
-        sc?.code === 'SELF_UPDATE_BLOCKED'
-          ? t.errSelfUpdate
-          : isLocked
-            ? formatLockedError(
-                isAlreadyDisabled ? t.errFilesLockedDisabled : t.errFilesLocked,
-                sc?.code,
-                sc?.error,
-              )
-            : sc?.error || 'Failed to update plugin.',
-      );
+      if (sc?.code === 'SELF_UPDATE_BLOCKED') {
+        showToast('error', t.errSelfUpdate);
+      } else if (isLocked) {
+        const baseMsg = isAlreadyDisabled
+          ? t.errFilesLockedDisabled
+          : hotDisableAttempted
+            ? t.errFilesLockedAfterHotDisable
+            : t.errFilesLocked;
+        showToast('error', formatLockedError(baseMsg, sc?.code, sc?.error));
+      } else if (sc?.hotReload?.manualActionRequired) {
+        const fallbackDetail = getHotReloadFallbackText(sc.hotReload, t, state.locale, sc?.error);
+        showToast(
+          'error',
+          sc?.error && !sc.error.includes(fallbackDetail)
+            ? `${sc.error} (${fallbackDetail})`
+            : fallbackDetail,
+        );
+      } else {
+        showToast('error', sc?.error || 'Failed to update plugin.');
+      }
     }
   } catch (err) {
     showToast('error', err instanceof Error ? err.message : String(err));
@@ -528,6 +655,10 @@ function renderPluginCard(p: PluginItem): string {
   const busy = state.busyPluginId === p.id;
   const initials = (p.displayName || p.name || '?').slice(0, 2).toUpperCase();
   const customizationUri = getCustomizationUri(p);
+  const fallbackEntry = state.fallbackById[p.id];
+  const fallbackText = fallbackEntry
+    ? getHotReloadFallbackText(fallbackEntry.hotReload, t, state.locale, fallbackEntry.errorText)
+    : '';
 
   const sourceBadge = p.isBuiltin
     ? `<span class="badge">${esc(t.builtin)}</span>`
@@ -583,8 +714,13 @@ function renderPluginCard(p: PluginItem): string {
 
       ${
         managingNative
-          ? `<div class="native-guide-box" data-native-guide="${esc(p.id)}">
+          ? `<div class="native-guide-box ${fallbackText ? 'is-fallback' : ''}" data-native-guide="${esc(p.id)}">
               <div class="native-guide-title">${esc(t.nativeManageTitle)}</div>
+              ${
+                fallbackText
+                  ? `<div class="native-guide-fallback"><strong>${esc(t.hotReloadFallbackNoticeTitle)}:</strong> ${esc(fallbackText)}</div>`
+                  : ''
+              }
               <p class="native-guide-desc">${esc(t.nativeManageDesc)}</p>
               <div class="native-guide-uri-row">
                 <span class="native-guide-uri-label">${esc(t.nativeManageLinkLabel)}:</span>
@@ -740,22 +876,61 @@ function renderModal(): string {
   // Success View inside Modal
   if (m.success) {
     const installed = m.success.plugin;
+    const isOverwrite = Boolean(m.success.overwrote);
+    const hr = m.success.hotReload;
+    const isManualFallback = isOverwrite && Boolean(hr?.manualActionRequired);
+    const isHotReloaded = isOverwrite && Boolean(hr?.reloaded) && !isManualFallback;
+    const isOriginallyDisabled =
+      isOverwrite && hr?.reason === 'originally-disabled' && m.success.enabled !== true;
+
+    const successModalTitle = isOverwrite
+      ? isManualFallback
+        ? t.updateManualFallbackTitle
+        : t.updateSuccessTitle
+      : t.installSuccessTitle;
+
+    const alertClass = isManualFallback ? 'alert-warning' : 'alert-success';
+    const alertIcon = isManualFallback ? icons.info : icons.check;
+    const alertBody = isManualFallback
+      ? getHotReloadFallbackText(hr, t, state.locale)
+      : isHotReloaded
+        ? hr?.method === 'config-toggle+in-place-sync'
+          ? t.updateHotReloadInPlaceHint
+          : t.updateHotReloadSuccessHint
+        : isOriginallyDisabled
+          ? t.updateDisabledSuccessHint
+          : t.installSuccessHint;
+
+    const hotReloadMethodLabel = !isOverwrite
+      ? ''
+      : isManualFallback
+        ? t.hotReloadMethodFallback
+        : isHotReloaded
+          ? hr?.method === 'config-toggle+in-place-sync'
+            ? t.hotReloadMethodInPlace
+            : t.hotReloadMethodToggle
+          : isOriginallyDisabled
+            ? t.hotReloadMethodOriginallyDisabled
+            : '';
+
+    const fallbackUri = hr?.customizationUri || installed.customizationUri || `customization://${installed.dir}`;
+
     return `
       <div class="modal-backdrop" data-action="backdrop-close">
         <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
           <div class="modal-header">
             <div>
-              <h2 class="modal-title" id="modal-title">${esc(t.installSuccessTitle)}</h2>
+              <h2 class="modal-title" id="modal-title">${esc(successModalTitle)}</h2>
               <p class="modal-subtitle">${esc(installed.displayName)}${installed.version ? ` v${esc(installed.version)}` : ''}</p>
             </div>
             <button class="modal-close" data-action="close-modal" aria-label="Close">${icons.close}</button>
           </div>
 
-          <div class="alert alert-success">
-            <span>${icons.check}</span>
+          <div class="alert ${alertClass}">
+            <span>${alertIcon}</span>
             <div>
               <div class="alert-title">${esc(installed.dir)}</div>
-              <div class="alert-body">${esc(t.installSuccessHint)}</div>
+              <div class="alert-body">${esc(alertBody)}</div>
             </div>
           </div>
 
@@ -768,6 +943,22 @@ function renderModal(): string {
               <span class="detail-key">${esc(t.pathLabel)}</span>
               <span class="detail-val">${esc(installed.path)}</span>
             </div>
+            ${
+              hotReloadMethodLabel
+                ? `<div class="detail-row">
+                    <span class="detail-key">${esc(t.hotReloadStatusLabel)}</span>
+                    <span class="detail-val">${esc(hotReloadMethodLabel)}</span>
+                  </div>`
+                : ''
+            }
+            ${
+              isManualFallback
+                ? `<div class="detail-row">
+                    <span class="detail-key">${esc(t.nativeManageLinkLabel)}</span>
+                    <span class="detail-val">${esc(fallbackUri)}</span>
+                  </div>`
+                : ''
+            }
           </div>
 
           <ul class="steps-list">
@@ -1068,7 +1259,7 @@ function render() {
 
       ${
         state.toast
-          ? `<div class="toast ${state.toast.type === 'error' ? 'error' : ''}">
+          ? `<div class="toast ${state.toast.type === 'error' ? 'error' : state.toast.type === 'warning' ? 'warning' : ''}">
               <span>${esc(state.toast.text)}</span>
               <button type="button" class="btn btn-ghost btn-sm" data-action="dismiss-toast">${icons.close}</button>
             </div>`
@@ -1285,6 +1476,10 @@ function bindEvents() {
         void refreshInventory();
         break;
       case 'dismiss-toast':
+        if (toastTimer !== null) {
+          window.clearTimeout(toastTimer);
+          toastTimer = null;
+        }
         state.toast = null;
         render();
         break;
@@ -1319,7 +1514,12 @@ function bindEvents() {
       }
       case 'toggle-manage-native': {
         const id = actionEl.dataset.id || '';
-        state.manageGuideId = state.manageGuideId === id ? null : id;
+        if (state.manageGuideId === id) {
+          state.manageGuideId = null;
+          delete state.fallbackById[id];
+        } else {
+          state.manageGuideId = id;
+        }
         render();
         break;
       }
@@ -1366,9 +1566,16 @@ function bindEvents() {
         break;
       case 'install-another':
         state.modal.source = '';
+        state.modal.sourceType = 'auto';
+        state.modal.registryPreset = 'official';
+        state.modal.customRegistry = '';
         state.modal.ref = '';
         state.modal.subpath = '';
+        state.modal.localMode = 'copy';
+        state.modal.scope = 'global';
+        state.modal.workspacePath = state.workspacePath || '';
         state.modal.targetDirName = '';
+        state.modal.overwrite = false;
         state.modal.error = null;
         state.modal.errorCode = null;
         state.modal.success = null;
@@ -1405,12 +1612,41 @@ app.ontoolinput = () => {
 };
 
 app.ontoolresult = (result) => {
-  const sc = result.structuredContent as Partial<InventoryPayload> | undefined;
+  const sc = result.structuredContent as
+    | (Partial<InventoryPayload> & Partial<InstallToolResponse>)
+    | undefined;
   if (sc) {
     applyInventory(sc);
-    if (sc.lastInstall?.ok) {
+    if (sc.ok === false) {
       const t = getMessages(state.locale);
-      showToast('success', `${t.toastInstalled}: ${sc.lastInstall.plugin.displayName}`);
+      const isLocked = sc.locked === true;
+      const isAlreadyDisabled = Boolean(sc.alreadyDisabled);
+      const hotDisableAttempted =
+        sc.hotReload?.attempted === true || sc.hotReload?.reason === 'locked-after-disable';
+      let errText: string;
+      if (sc.code === 'SELF_UPDATE_BLOCKED') {
+        errText = t.errSelfUpdate;
+      } else if (isLocked) {
+        const baseMsg = isAlreadyDisabled
+          ? t.errFilesLockedDisabled
+          : hotDisableAttempted
+            ? t.errFilesLockedAfterHotDisable
+            : t.errFilesLocked;
+        errText = formatLockedError(baseMsg, sc.code, sc.error);
+      } else if (sc.hotReload?.manualActionRequired) {
+        const fallbackDetail = getHotReloadFallbackText(sc.hotReload, t, state.locale, sc.error);
+        errText =
+          sc.error && !sc.error.includes(fallbackDetail)
+            ? `${sc.error} (${fallbackDetail})`
+            : fallbackDetail;
+      } else {
+        errText = sc.error || 'Operation failed.';
+      }
+      showToast('error', errText);
+    } else if (sc.lastInstall?.ok) {
+      notifyInstallOutcome(sc.lastInstall, Boolean(sc.lastInstall.overwrote), {
+        openGuideOnFallback: true,
+      });
     }
     if (sc.openModal || sc.initialSource) {
       openModal(sc.initialSource || '');
@@ -1418,6 +1654,15 @@ app.ontoolresult = (result) => {
     }
   } else {
     state.loading = false;
+    if (result.isError) {
+      const contentItems = (result as { content?: Array<{ type?: string; text?: string }> }).content;
+      const firstText = Array.isArray(contentItems)
+        ? contentItems.find((c) => c && c.type === 'text' && typeof c.text === 'string')?.text
+        : undefined;
+      if (firstText) {
+        showToast('error', firstText);
+      }
+    }
   }
   render();
 };

@@ -25,7 +25,7 @@ An Antigravity plugin powered by an integrated **MCP App** that lets you install
   - Local install modes: **Copy files** (isolated) or **Symlink / Junction** (macOS/Linux live dev link).
   - Collapsible format guide with one-click example insertion, branch/subdirectory fields, install scope selection (**Global** `~/.gemini/config/plugins` or **Workspace** `<workspace>/.agents/plugins`), and conflict overwrite protection.
 - **Installed Plugin Management**:
-  - View global, workspace, and built-in plugins with component badges (`Skills`, `MCP`, `Agents`, `Rules`, `Hooks`, `Sidecars`), manifest validation notices, read-only live status badges with direct guidance/jump links (`customization://<dir>`) to Antigravity's native **Customizations** page for real-time enable/disable (never hand-editing `config.json` behind the Language Server), atomic backup-and-swap update/reinstall with rollback protection, and safe uninstall (protects built-in plugins and itself).
+  - View global, workspace, and built-in plugins with component badges (`Skills`, `MCP`, `Agents`, `Rules`, `Hooks`, `Sidecars`), manifest validation notices, live enable/disable status badges with direct guidance/jump links (`customization://<dir>`) to Antigravity's native **Customizations** page, one-click **Update / Reinstall** with automatic **hot-update & hot-reload** for global plugins (atomic `config.json` toggle + backup-and-swap replace or watched-directory in-place sync, preserving disabled state and rolling back files + config on failure, with clear manual fallback when unsupported or externally locked), and safe uninstall (protects built-in plugins and itself).
 - **Zero Runtime Dependencies**:
   - The MCP server runs purely on Node.js (`>= 18.18.0`) built-in modules, so cloning or installing the plugin works out of the box without running `npm install`.
 
@@ -70,7 +70,11 @@ Antigravity automatically discovers newly added plugins without a restart.
 1. **Sidebar / Auxiliary Pane**: Click **Plugin Installer** in the Antigravity App left sidebar (or open it from the side pane `+` menu).
 2. **Install a Plugin**: Click **`+ Install Plugin`** at the top right, paste a GitHub URL, npm package name, or local directory path, adjust options if needed, and click **Install Plugin**.
 3. **Slash Command / Chat**: Invoke `/install-plugin` in chat or ask the agent to open the Plugin Installer or install a specific plugin URL directly.
-4. **Enable / Disable Plugins**: Newly installed plugins are enabled by default and hot-discovered by Antigravity. Because Antigravity's Language Server manages live reload for MCP servers, sidecars, hooks, and rules, use Antigravity's native **Customizations > Installed** page to enable or disable plugins live (click **Enable / Disable** on any card in **Plugin Installer** for the plugin's `customization://<dir>` link and quick chat jump).
+4. **Enable / Disable Plugins**: Newly installed plugins are enabled by default and hot-discovered by Antigravity. Because Antigravity's Language Server manages live reload for MCP servers, sidecars, hooks, and rules, use Antigravity's native **Customizations > Installed** page to enable or disable plugins live (click **Enable / Disable** on any card in **Plugin Installer** for the plugin's `customization://<dir>` link and quick chat jump). Never hand-edit `~/.gemini/config/config.json` manually.
+5. **Update & Hot-Reload Plugins**: Click **Update** on any plugin card (or install with overwrite enabled) to update across **Windows**, **macOS**, and **Linux** without manually pre-disabling or restarting Antigravity:
+   - **Global plugins (enabled)**: Automatically performs an atomic `config.json` disable → settle → backup-and-swap replace (or watched-directory in-place sync when directory watchers hold a handle on Windows) → atomic re-enable so Antigravity reloads updated skills, MCP servers, sidecars, hooks, and rules immediately.
+   - **Global plugins (originally disabled)**: Updates files in place while keeping the plugin disabled.
+   - **Manual fallback**: If automatic hot-reload is unsupported or fails—such as **workspace** (`.agents/plugins`) or **built-in** plugins, updating **Plugin Installer** itself (use `npm run install:local` or `agy plugin install`), persistent file locks held by external processes, or an invalid/unwritable `config.json`—Plugin Installer restores previous files/config on error and opens the manual fallback guidance (`customization://<dir>` / restart prompt).
 
 ## Configuration
 
@@ -81,7 +85,7 @@ The bundled MCP server (`mcp_config.json`) requires no secrets or manual configu
 | `ANTIGRAVITY_PLUGINS_DIR` | Override the default global plugins directory (`~/.gemini/config/plugins`). |
 | `ANTIGRAVITY_BUILTIN_PLUGINS_DIR` | Override the built-in plugins directory scanned as read-only. |
 | `ANTIGRAVITY_APP_DATA_DIR` | Override the Antigravity app data root (used to resolve `builtin/plugins` fallback). |
-| `ANTIGRAVITY_CONFIG_PATH` | Override the Antigravity `config.json` path read (read-only) to display plugin enable/disable status. |
+| `ANTIGRAVITY_CONFIG_PATH` | Override the Antigravity `config.json` path used to read plugin enablement status and perform atomic hot-reload toggles during global plugin updates. |
 | `PLUGIN_INSTALLER_APP_HTML` | Point to a custom HTML file path for rapid UI iteration. |
 
 ## Development & Building

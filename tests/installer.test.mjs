@@ -8,6 +8,12 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import {
+  assessHotReloadEligibility,
+  inspectConfigSnapshot,
+  mutatePluginEnablement,
+  restoreConfigSnapshot,
+} from '../server/hot-reload.mjs';
+import {
   extractTarGz,
   installPlugin,
   parsePluginSource,
@@ -16,6 +22,8 @@ import {
   InstallRegistry,
   getBuiltinPluginsDir,
   getConfigPath,
+  getGlobalPluginsDir,
+  getWorkspacePluginsDir,
   isSamePath,
   listInstalledPlugins,
   readAntigravityConfig,
@@ -25,6 +33,7 @@ import {
 } from '../server/plugins.mjs';
 import { parseJsonc, validatePluginDir } from '../server/validator.mjs';
 import { stageDeployablePlugin } from '../scripts/install-local.mjs';
+import { resolvePowerShellBin } from './e2e/helpers/process-lock.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -189,6 +198,8 @@ test('local plugin install (copy & link), overwrite guard, list, and safe uninst
     assert.equal(res1.ok, true);
     assert.equal(res1.plugin.dir, 'sample-demo');
     assert.equal(res1.plugin.mode, 'copy');
+    assert.equal(res1.hotReload.reason, 'fresh-install');
+    assert.equal(res1.hotReload.manualActionRequired, false);
 
     // 2. Duplicate without overwrite fails with PLUGIN_EXISTS
     await assert.rejects(
@@ -203,16 +214,20 @@ test('local plugin install (copy & link), overwrite guard, list, and safe uninst
       (err) => err.code === 'PLUGIN_EXISTS',
     );
 
-    // 3. Overwrite with link mode succeeds
+    // 3. Overwrite with link mode succeeds and hot-reloads
     const res2 = await installPlugin({
       source: srcPlugin,
       mode: 'link',
       scope: 'global',
       overwrite: true,
+      disableSettleMs: 0,
       installRegistry: registry,
     });
     assert.equal(res2.ok, true);
     assert.equal(res2.plugin.mode, 'link');
+    assert.equal(res2.hotReload.reloaded, true);
+    assert.equal(res2.hotReload.method, 'config-toggle');
+    assert.equal(res2.hotReload.manualActionRequired, false);
 
     // 4. List installed plugins includes logo data URI & symlink flag
     const inventory = await listInstalledPlugins({ registry });
@@ -591,6 +606,9 @@ test('R2 + R3: MCP stdio does not expose app_set_plugin_enabled and app_reinstal
       arguments: { dir: 'dir-slug', scope: 'global' },
     });
     assert.equal(reinst.result.structuredContent.ok, true);
+    assert.equal(reinst.result.structuredContent.install.hotReload.reason, 'originally-disabled');
+    assert.equal(reinst.result.structuredContent.install.hotReload.reloaded, false);
+    assert.equal(reinst.result.structuredContent.install.hotReload.manualActionRequired, false);
     const updatedCard = reinst.result.structuredContent.inventory.plugins.find((p) => p.dir === 'dir-slug');
     assert.equal(updatedCard.version, '1.1.0');
     assert.equal(updatedCard.enabled, false);
@@ -613,7 +631,7 @@ test('R2 + R3: MCP stdio does not expose app_set_plugin_enabled and app_reinstal
   }
 });
 
-test('R3: installPlugin retries transient EBUSY without modifying config.json and gives actionable lock guidance on persistent locks', async () => {
+test('R3: installPlugin hot-reloads on transient EBUSY, rolls back config.json on persistent locks, and blocks self-update with structured hotReload', async () => {
   const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-r3-update-'));
   const prevPluginsDir = process.env.ANTIGRAVITY_PLUGINS_DIR;
   const prevConfigPath = process.env.ANTIGRAVITY_CONFIG_PATH;
@@ -633,7 +651,7 @@ test('R3: installPlugin retries transient EBUSY without modifying config.json an
     // Initial install
     await installPlugin({ source: srcDir, scope: 'global' });
 
-    // 1. Overwrite plugin while simulating transient EBUSY lock on removal (config.json untouched)
+    // 1. Overwrite plugin while simulating transient EBUSY lock on removal -> hot-disable + replace + re-enable
     await fs.writeFile(path.join(srcDir, 'plugin.json'), '{"name":"lock-demo","version":"2.0.0"}');
     let rmAttempts = 0;
 
@@ -641,6 +659,7 @@ test('R3: installPlugin retries transient EBUSY without modifying config.json an
       source: srcDir,
       scope: 'global',
       overwrite: true,
+      disableSettleMs: 0,
       removeRetries: 4,
       removeRetryDelayMs: 5,
       removeTarget: async (destPath, { attempt }) => {
@@ -658,7 +677,18 @@ test('R3: installPlugin retries transient EBUSY without modifying config.json an
     assert.equal(resOk.ok, true);
     assert.equal(resOk.overwrote, true);
     assert.equal(resOk.enabled, true);
-    assert.equal(await fs.readFile(configPath, 'utf8'), initialConfig);
+    assert.equal(resOk.hotReload.reloaded, true);
+    assert.equal(resOk.hotReload.attempted, true);
+    assert.equal(resOk.hotReload.method, 'config-toggle');
+    assert.equal(resOk.hotReload.manualActionRequired, false);
+    const parsedAfterOk = JSON.parse(await fs.readFile(configPath, 'utf8'));
+    assert.deepEqual(parsedAfterOk, {
+      plugins: { 'lock-demo': { enabled: true } },
+      userSettings: { theme: 'dark' },
+    });
+
+    // Restore compact config to verify exact rollback preservation in steps 2 & 3
+    await fs.writeFile(configPath, initialConfig, 'utf8');
 
     // 2. Failed source validation never touches existing files or config.json
     const brokenSrc = path.join(sandbox, 'broken-src');
@@ -676,13 +706,14 @@ test('R3: installPlugin retries transient EBUSY without modifying config.json an
     );
     assert.equal(await fs.readFile(configPath, 'utf8'), initialConfig);
 
-    // 3. Persistent EBUSY failure reports locked=true + customizationUri guidance without mutating config.json
+    // 3. Persistent EBUSY after hot-disable rolls back config.json and gives manual recovery guidance (not "Disable ... first")
     await assert.rejects(
       () =>
         installPlugin({
           source: srcDir,
           scope: 'global',
           overwrite: true,
+          disableSettleMs: 0,
           removeRetries: 1,
           removeRetryDelayMs: 5,
           removeTarget: async () => {
@@ -692,16 +723,24 @@ test('R3: installPlugin retries transient EBUSY without modifying config.json an
           },
         }),
       (err) => {
-        assert.match(err.message, /files are locked \(EBUSY\)/);
+        assert.match(err.message, /files remained locked \(EBUSY\)/);
         assert.match(err.message, /customization:\/\/lock-demo/);
+        assert.doesNotMatch(err.message, /Disable "lock-demo"/);
         assert.equal(err.locked, true);
+        assert.equal(err.alreadyDisabled, false);
         assert.equal(err.customizationUri, 'customization://lock-demo');
+        assert.equal(err.hotReload.attempted, true);
+        assert.equal(err.hotReload.succeeded, false);
+        assert.equal(err.hotReload.reloaded, false);
+        assert.equal(err.hotReload.manualActionRequired, true);
+        assert.equal(err.hotReload.reason, 'locked-after-disable');
+        assert.equal(err.hotReload.restoredEnabled, true);
         return true;
       },
     );
     assert.equal(await fs.readFile(configPath, 'utf8'), initialConfig);
 
-    // 4. Live self-overwrite guard blocks replacing running pluginRoot
+    // 4. Live self-overwrite guard blocks replacing running pluginRoot with structured hotReload
     await assert.rejects(
       () =>
         installPlugin({
@@ -710,7 +749,14 @@ test('R3: installPlugin retries transient EBUSY without modifying config.json an
           overwrite: true,
           pluginRoot: path.join(pluginsDir, 'lock-demo'),
         }),
-      (err) => err.code === 'SELF_UPDATE_BLOCKED',
+      (err) => {
+        assert.equal(err.code, 'SELF_UPDATE_BLOCKED');
+        assert.equal(err.customizationUri, 'customization://lock-demo');
+        assert.equal(err.hotReload.reason, 'self-update-blocked');
+        assert.equal(err.hotReload.manualActionRequired, true);
+        assert.equal(err.hotReload.method, 'manual-fallback');
+        return true;
+      },
     );
   } finally {
     if (prevPluginsDir === undefined) delete process.env.ANTIGRAVITY_PLUGINS_DIR;
@@ -758,11 +804,11 @@ test('R3 hardening: atomic backup/swap keeps files intact on permanent lock and 
 
     if (process.platform === 'win32') {
       lockerProc = spawn(
-        'powershell.exe',
+        resolvePowerShellBin(),
         [
           '-NoProfile',
           '-Command',
-          `$fs = [System.IO.File]::Open($env:LOCK_TARGET, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None); [Console]::Out.WriteLine('LOCKED'); [Console]::In.ReadLine() | Out-Null; $fs.Dispose()`,
+          `$fs = [System.IO.File]::Open($env:LOCK_TARGET, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None); [Console]::Out.WriteLine('LOCKED'); [Console]::Out.Flush(); [Console]::In.ReadLine() | Out-Null; $fs.Dispose()`,
         ],
         {
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -771,9 +817,19 @@ test('R3 hardening: atomic backup/swap keeps files intact on permanent lock and 
       );
 
       await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Timed out waiting for Windows file lock')), 8000);
         let out = '';
+        let errOut = '';
+        const timer = setTimeout(
+          () =>
+            reject(
+              new Error(
+                `Timed out waiting for Windows file lock (out=${JSON.stringify(out)}, err=${JSON.stringify(errOut)})`,
+              ),
+            ),
+          8000,
+        );
         lockerProc.stdout.setEncoding('utf8');
+        lockerProc.stderr.setEncoding('utf8');
         lockerProc.stdout.on('data', (chunk) => {
           out += chunk;
           if (out.includes('LOCKED')) {
@@ -781,9 +837,12 @@ test('R3 hardening: atomic backup/swap keeps files intact on permanent lock and 
             resolve();
           }
         });
+        lockerProc.stderr.on('data', (chunk) => {
+          errOut += chunk;
+        });
         lockerProc.once('exit', (code) => {
           clearTimeout(timer);
-          reject(new Error(`Locker exited early with code ${code}`));
+          reject(new Error(`Locker exited early with code ${code}: ${errOut}`));
         });
       });
 
@@ -797,7 +856,13 @@ test('R3 hardening: atomic backup/swap keeps files intact on permanent lock and 
             removeRetries: 2,
             removeRetryDelayMs: 25,
           }),
-        /files are locked/,
+        (err) => {
+          assert.match(err.message, /files (?:are|remained) locked/);
+          assert.equal(err.locked, true);
+          assert.equal(err.hotReload.reason, 'locked-after-disable');
+          assert.equal(err.hotReload.restoredEnabled, true);
+          return true;
+        },
       );
     } else {
       await assert.rejects(
@@ -814,8 +879,20 @@ test('R3 hardening: atomic backup/swap keeps files intact on permanent lock and 
               e.code = 'EPERM';
               throw e;
             },
+            installRegistry: {
+              record: async () => {
+                const e = new Error('EBUSY: simulated file lock');
+                e.code = 'EBUSY';
+                throw e;
+              },
+            },
           }),
-        /files are locked/,
+        (err) => {
+          assert.match(err.message, /files (?:are|remained) locked/);
+          assert.equal(err.locked, true);
+          assert.equal(err.hotReload.reason, 'locked-after-disable');
+          return true;
+        },
       );
     }
 
@@ -868,16 +945,20 @@ test('R3 hardening: atomic backup/swap keeps files intact on permanent lock and 
     const entriesAfterRollback = await fs.readdir(pluginsDir);
     assert.deepEqual(entriesAfterRollback, ['perm-lock-demo']);
 
-    // Unlocked update succeeds and cleans up backup directory without touching config.json
+    // Unlocked update succeeds, cleans up backup directory, and hot-reloads via config.json
     const resSuccess = await installPlugin({
       source: srcV2,
       scope: 'global',
       overwrite: true,
+      disableSettleMs: 0,
     });
     assert.equal(resSuccess.ok, true);
     assert.equal(resSuccess.overwrote, true);
     assert.equal(resSuccess.enabled, true);
-    assert.equal(await fs.readFile(configPath, 'utf8'), '{"plugins":{}}');
+    assert.equal(resSuccess.hotReload.reloaded, true);
+    assert.equal(resSuccess.hotReload.reason, 'ok');
+    const cfgAfterSuccess = JSON.parse(await fs.readFile(configPath, 'utf8'));
+    assert.equal(cfgAfterSuccess.plugins['perm-lock-demo']?.enabled, true);
     const manifestV2 = JSON.parse(await fs.readFile(path.join(destPath, 'plugin.json'), 'utf8'));
     assert.equal(manifestV2.version, '2.0.0');
     const entriesAfterSuccess = await fs.readdir(pluginsDir);
@@ -1102,11 +1183,11 @@ test('R3 hardening: symlink/junction overwrite with mode=copy failing mid-copy r
 
     if (process.platform === 'win32') {
       lockerProc = spawn(
-        'powershell.exe',
+        resolvePowerShellBin(),
         [
           '-NoProfile',
           '-Command',
-          `$fs = [System.IO.File]::Open($env:LOCK_TARGET, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None); [Console]::Out.WriteLine('LOCKED'); [Console]::In.ReadLine() | Out-Null; $fs.Dispose()`,
+          `$fs = [System.IO.File]::Open($env:LOCK_TARGET, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None); [Console]::Out.WriteLine('LOCKED'); [Console]::Out.Flush(); [Console]::In.ReadLine() | Out-Null; $fs.Dispose()`,
         ],
         {
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -1271,6 +1352,11 @@ test('R4: disabled plugin falls back to in-place sync when directory rename is b
     assert.equal(res.overwrote, true);
     assert.equal(res.replacementMode, 'in-place');
     assert.equal(res.enabled, false);
+    assert.equal(res.hotReload.reason, 'originally-disabled');
+    assert.equal(res.hotReload.attempted, false);
+    assert.equal(res.hotReload.reloaded, false);
+    assert.equal(res.hotReload.fallbackUsed, true);
+    assert.equal(res.hotReload.manualActionRequired, false);
 
     // Verify updated, added, flipped, and pruned files
     const manifest = JSON.parse(await fs.readFile(path.join(destPath, 'plugin.json'), 'utf8'));
@@ -1373,11 +1459,11 @@ test('R4: disabled plugin in-place sync rolls back on genuinely locked file and 
       // Lock with FileShare.Read so backup copy succeeds, aaa-first.txt updates,
       // and then overwriting zzz-locked.txt fails mid-sync to exercise full rollback.
       lockerProc = spawn(
-        'powershell.exe',
+        resolvePowerShellBin(),
         [
           '-NoProfile',
           '-Command',
-          `$fs = [System.IO.File]::Open($env:LOCK_TARGET, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read); [Console]::Out.WriteLine('LOCKED'); [Console]::In.ReadLine() | Out-Null; $fs.Dispose()`,
+          `$fs = [System.IO.File]::Open($env:LOCK_TARGET, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read); [Console]::Out.WriteLine('LOCKED'); [Console]::Out.Flush(); [Console]::In.ReadLine() | Out-Null; $fs.Dispose()`,
         ],
         {
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -1386,9 +1472,19 @@ test('R4: disabled plugin in-place sync rolls back on genuinely locked file and 
       );
 
       await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Timed out waiting for Windows file lock')), 8000);
         let out = '';
+        let errOut = '';
+        const timer = setTimeout(
+          () =>
+            reject(
+              new Error(
+                `Timed out waiting for Windows file lock (out=${JSON.stringify(out)}, err=${JSON.stringify(errOut)})`,
+              ),
+            ),
+          8000,
+        );
         lockerProc.stdout.setEncoding('utf8');
+        lockerProc.stderr.setEncoding('utf8');
         lockerProc.stdout.on('data', (chunk) => {
           out += chunk;
           if (out.includes('LOCKED')) {
@@ -1396,9 +1492,12 @@ test('R4: disabled plugin in-place sync rolls back on genuinely locked file and 
             resolve();
           }
         });
+        lockerProc.stderr.on('data', (chunk) => {
+          errOut += chunk;
+        });
         lockerProc.once('exit', (code) => {
           clearTimeout(timer);
-          reject(new Error(`Locker exited early with code ${code}`));
+          reject(new Error(`Locker exited early with code ${code}: ${errOut}`));
         });
       });
 
@@ -1414,6 +1513,11 @@ test('R4: disabled plugin in-place sync rolls back on genuinely locked file and 
         (err) => {
           assert.equal(err.locked, true);
           assert.equal(err.alreadyDisabled, true);
+          assert.equal(err.hotReload.reason, 'locked-after-disable');
+          assert.equal(err.hotReload.attempted, false);
+          assert.equal(err.hotReload.manualActionRequired, true);
+          assert.equal(err.hotReload.previousEnabled, false);
+          assert.equal(err.hotReload.restoredEnabled, false);
           assert.match(err.message, /disabled plugin/i);
           assert.match(err.message, /files are locked/i);
           assert.match(err.message, /at "zzz-locked\.txt"/);
@@ -1472,7 +1576,7 @@ test('R4: disabled plugin in-place sync rolls back on genuinely locked file and 
   }
 });
 
-test('R4: enabled plugin under directory lock still refuses with locked=true, alreadyDisabled=false, and customizationUri', async () => {
+test('R4: enabled plugin under directory lock hot-reloads via config-toggle+in-place-sync', async () => {
   const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-r4-enabled-lock-'));
   const prevPluginsDir = process.env.ANTIGRAVITY_PLUGINS_DIR;
   const prevConfigPath = process.env.ANTIGRAVITY_CONFIG_PATH;
@@ -1521,28 +1625,34 @@ test('R4: enabled plugin under directory lock still refuses with locked=true, al
       };
     }
 
-    await assert.rejects(
-      () =>
-        installPlugin({
-          source: srcV2,
-          scope: 'global',
-          overwrite: true,
-          removeRetries: 1,
-          removeRetryDelayMs: 20,
-          moveExistingToBackup: moveHook,
-        }),
-      (err) => {
-        assert.equal(err.locked, true);
-        assert.equal(err.alreadyDisabled, false);
-        assert.equal(err.customizationUri, 'customization://enabled-watch-demo');
-        assert.match(err.message, /Disable "enabled-watch-demo"/);
-        return true;
-      },
-    );
+    const res = await installPlugin({
+      source: srcV2,
+      scope: 'global',
+      overwrite: true,
+      disableSettleMs: 0,
+      removeRetries: 1,
+      removeRetryDelayMs: 20,
+      moveExistingToBackup: moveHook,
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.overwrote, true);
+    assert.equal(res.replacementMode, 'in-place');
+    assert.equal(res.enabled, true);
+    assert.equal(res.hotReload.supported, true);
+    assert.equal(res.hotReload.attempted, true);
+    assert.equal(res.hotReload.succeeded, true);
+    assert.equal(res.hotReload.reloaded, true);
+    assert.equal(res.hotReload.fallbackUsed, true);
+    assert.equal(res.hotReload.manualActionRequired, false);
+    assert.equal(res.hotReload.method, 'config-toggle+in-place-sync');
+    assert.equal(res.hotReload.reason, 'ok');
 
     const manifest = JSON.parse(await fs.readFile(path.join(destPath, 'plugin.json'), 'utf8'));
-    assert.equal(manifest.version, '1.0.0');
-    assert.equal(await fs.readFile(configPath, 'utf8'), initialConfig);
+    assert.equal(manifest.version, '2.0.0');
+    assert.equal(await fs.readFile(path.join(destPath, 'sidecars', 'inspector', 'main.mjs'), 'utf8'), 'v2');
+    const cfgAfter = JSON.parse(await fs.readFile(configPath, 'utf8'));
+    assert.equal(cfgAfter.plugins['enabled-watch-demo'].enabled, true);
   } finally {
     if (watcher) {
       try {
@@ -1672,11 +1782,11 @@ test(
       // 2. Disabled + genuinely locked file -> forwards locked=true, alreadyDisabled=true
       const lockedFile = path.join(destPath, 'sidecars', 'inspector', 'main.mjs');
       lockerProc = spawn(
-        'powershell.exe',
+        resolvePowerShellBin(),
         [
           '-NoProfile',
           '-Command',
-          `$fs = [System.IO.File]::Open($env:LOCK_TARGET, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read); [Console]::Out.WriteLine('LOCKED'); [Console]::In.ReadLine() | Out-Null; $fs.Dispose()`,
+          `$fs = [System.IO.File]::Open($env:LOCK_TARGET, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read); [Console]::Out.WriteLine('LOCKED'); [Console]::Out.Flush(); [Console]::In.ReadLine() | Out-Null; $fs.Dispose()`,
         ],
         {
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -1707,22 +1817,35 @@ test(
       assert.equal(updFail.result.structuredContent.ok, false);
       assert.equal(updFail.result.structuredContent.locked, true);
       assert.equal(updFail.result.structuredContent.alreadyDisabled, true);
+      assert.equal(updFail.result.structuredContent.hotReload.reason, 'locked-after-disable');
+      assert.equal(updFail.result.structuredContent.hotReload.manualActionRequired, true);
 
-      // 3. Enabled + watched subdir -> forwards locked=true, alreadyDisabled=false
+      // 3. Enabled + watched subdir -> hot-reloads in-place via config-toggle+in-place-sync
       await stopLocker();
       await fs.writeFile(
         configPath,
         JSON.stringify({ plugins: { 'mcp-watch-demo': { enabled: true } } }, null, 2),
         'utf8',
       );
-      const updEnabledLocked = await rpc(5, 'tools/call', {
+      await fs.writeFile(
+        path.join(srcDir, 'plugin.json'),
+        JSON.stringify({ name: 'mcp-watch-demo', displayName: 'MCP Watch Demo', version: '2.1.0' }),
+      );
+      await fs.writeFile(path.join(srcDir, 'sidecars', 'inspector', 'main.mjs'), 'v2.1', 'utf8');
+      const updEnabledHot = await rpc(5, 'tools/call', {
         name: 'app_install_plugin',
         arguments: { source: srcDir, scope: 'global', overwrite: true },
       });
-      assert.equal(updEnabledLocked.result.structuredContent.ok, false);
-      assert.equal(updEnabledLocked.result.structuredContent.locked, true);
-      assert.equal(updEnabledLocked.result.structuredContent.alreadyDisabled, false);
-      assert.equal(updEnabledLocked.result.structuredContent.customizationUri, 'customization://mcp-watch-demo');
+      assert.equal(updEnabledHot.result.structuredContent.ok, true);
+      assert.equal(updEnabledHot.result.structuredContent.install.replacementMode, 'in-place');
+      assert.equal(updEnabledHot.result.structuredContent.install.enabled, true);
+      assert.equal(updEnabledHot.result.structuredContent.install.hotReload.reloaded, true);
+      assert.equal(updEnabledHot.result.structuredContent.install.hotReload.method, 'config-toggle+in-place-sync');
+      assert.equal(updEnabledHot.result.structuredContent.install.hotReload.manualActionRequired, false);
+      assert.equal(
+        await fs.readFile(path.join(destPath, 'sidecars', 'inspector', 'main.mjs'), 'utf8'),
+        'v2.1',
+      );
     } finally {
       await stopLocker();
       if (watcher) {
@@ -1749,3 +1872,1249 @@ test(
     }
   },
 );
+
+
+// ============================================================================
+// Milestone M1 Expansion: Groups A, B, C, D
+// ============================================================================
+
+async function withIsolatedSandbox(prefix, fn) {
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  const prevPluginsDir = process.env.ANTIGRAVITY_PLUGINS_DIR;
+  const prevBuiltinDir = process.env.ANTIGRAVITY_BUILTIN_PLUGINS_DIR;
+  const prevConfigPath = process.env.ANTIGRAVITY_CONFIG_PATH;
+  const prevAppDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR;
+
+  const pluginsDir = path.join(sandbox, 'plugins');
+  const builtinDir = path.join(sandbox, 'builtin');
+  const dataDir = path.join(sandbox, 'data');
+  const configPath = path.join(sandbox, 'config.json');
+
+  process.env.ANTIGRAVITY_PLUGINS_DIR = pluginsDir;
+  process.env.ANTIGRAVITY_BUILTIN_PLUGINS_DIR = builtinDir;
+  process.env.ANTIGRAVITY_CONFIG_PATH = configPath;
+
+  try {
+    return await fn({ sandbox, pluginsDir, builtinDir, dataDir, configPath });
+  } finally {
+    if (prevPluginsDir === undefined) delete process.env.ANTIGRAVITY_PLUGINS_DIR;
+    else process.env.ANTIGRAVITY_PLUGINS_DIR = prevPluginsDir;
+    if (prevBuiltinDir === undefined) delete process.env.ANTIGRAVITY_BUILTIN_PLUGINS_DIR;
+    else process.env.ANTIGRAVITY_BUILTIN_PLUGINS_DIR = prevBuiltinDir;
+    if (prevConfigPath === undefined) delete process.env.ANTIGRAVITY_CONFIG_PATH;
+    else process.env.ANTIGRAVITY_CONFIG_PATH = prevConfigPath;
+    if (prevAppDataDir === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppDataDir;
+    await fs.rm(sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+}
+
+async function withMcpServer({ dataDir, pluginsDir, builtinDir, configPath }, fn) {
+  const child = spawn(process.execPath, [path.join(REPO_ROOT, 'server', 'index.mjs'), '--data-dir', dataDir], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      ANTIGRAVITY_PLUGINS_DIR: pluginsDir,
+      ANTIGRAVITY_BUILTIN_PLUGINS_DIR: builtinDir,
+      ANTIGRAVITY_CONFIG_PATH: configPath,
+    },
+  });
+
+  let stdoutBuf = '';
+  const pending = new Map();
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    stdoutBuf += chunk;
+    let idx;
+    while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
+      const line = stdoutBuf.slice(0, idx).trim();
+      stdoutBuf = stdoutBuf.slice(idx + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      const resolver = pending.get(msg.id);
+      if (resolver) {
+        pending.delete(msg.id);
+        resolver(msg);
+      }
+    }
+  });
+
+  let nextId = 1;
+  const rpc = (method, params = {}) => {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timeout waiting for ${method}`)), 12000);
+      pending.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+  };
+
+  try {
+    await rpc('initialize', {
+      protocolVersion: '2025-11-25',
+      capabilities: {},
+      clientInfo: { name: 'test', version: '1.0' },
+    });
+    return await fn({ rpc });
+  } finally {
+    const exitPromise = new Promise((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolve();
+        return;
+      }
+      child.once('close', resolve);
+      setTimeout(resolve, 1000);
+    });
+    child.stdin.end();
+    child.kill();
+    await exitPromise;
+  }
+}
+
+test('Group A1: installPlugin and MCP tools execute strict false -> replace -> true hot-reload without pre-disable prompts', async () => {
+  await withIsolatedSandbox('agy-m1-a1-', async ({ sandbox, pluginsDir, builtinDir, dataDir, configPath }) => {
+    const srcDir = path.join(sandbox, 'src-hot');
+    await fs.mkdir(srcDir, { recursive: true });
+    await fs.writeFile(
+      path.join(srcDir, 'plugin.json'),
+      JSON.stringify({ name: 'hot-demo', displayName: 'Hot Demo', version: '1.0.0' }),
+    );
+    await fs.writeFile(path.join(srcDir, 'marker.txt'), 'v1', 'utf8');
+    await fs.writeFile(configPath, JSON.stringify({ plugins: { 'hot-demo': { enabled: true } } }), 'utf8');
+
+    const registry = new InstallRegistry(dataDir);
+    await installPlugin({ source: srcDir, scope: 'global', installRegistry: registry });
+
+    // 1. Direct installPlugin call verifies strict false -> replace -> true ordering
+    await fs.writeFile(
+      path.join(srcDir, 'plugin.json'),
+      JSON.stringify({ name: 'hot-demo', displayName: 'Hot Demo', version: '2.0.0' }),
+    );
+    await fs.writeFile(path.join(srcDir, 'marker.txt'), 'v2', 'utf8');
+
+    let enabledDuringReplace = null;
+    const directRes = await installPlugin({
+      source: srcDir,
+      scope: 'global',
+      overwrite: true,
+      disableSettleMs: 0,
+      installRegistry: registry,
+      moveExistingToBackup: async (destPath, backupPath) => {
+        const midCfg = JSON.parse(await fs.readFile(configPath, 'utf8'));
+        enabledDuringReplace = midCfg.plugins['hot-demo']?.enabled;
+        await fs.rename(destPath, backupPath);
+      },
+    });
+
+    assert.equal(enabledDuringReplace, false, 'config.json must be set to enabled:false during replacement');
+    assert.equal(directRes.ok, true);
+    assert.equal(directRes.overwrote, true);
+    assert.equal(directRes.enabled, true);
+    assert.deepEqual(directRes.hotReload, {
+      supported: true,
+      attempted: true,
+      succeeded: true,
+      reloaded: true,
+      fallbackUsed: false,
+      manualActionRequired: false,
+      method: 'config-toggle',
+      previousEnabled: true,
+      restoredEnabled: true,
+      reason: 'ok',
+    });
+    const afterDirectCfg = JSON.parse(await fs.readFile(configPath, 'utf8'));
+    assert.equal(afterDirectCfg.plugins['hot-demo'].enabled, true);
+
+    // 2. MCP tools: install_plugin, app_install_plugin, app_reinstall_plugin
+    await withMcpServer({ dataDir, pluginsDir, builtinDir, configPath }, async ({ rpc }) => {
+      await fs.writeFile(
+        path.join(srcDir, 'plugin.json'),
+        JSON.stringify({ name: 'hot-demo', displayName: 'Hot Demo', version: '3.0.0' }),
+      );
+      await fs.writeFile(path.join(srcDir, 'marker.txt'), 'v3', 'utf8');
+
+      const modelRes = await rpc('tools/call', {
+        name: 'install_plugin',
+        arguments: { source: srcDir, scope: 'global', overwrite: true },
+      });
+      assert.equal(modelRes.result.isError, undefined);
+      const modelText = modelRes.result.content[0].text;
+      assert.match(modelText, /hot-reloaded/i);
+      assert.match(modelText, /without manual disabling or restarting/i);
+      assert.doesNotMatch(modelText, /Manage it in Customizations/i);
+      assert.doesNotMatch(modelText, /Disable .* first/i);
+      assert.equal(modelRes.result.structuredContent.lastInstall.hotReload.reloaded, true);
+      assert.equal(modelRes.result.structuredContent.lastInstall.hotReload.reason, 'ok');
+
+      // app_install_plugin (overwrite with link mode)
+      await fs.writeFile(
+        path.join(srcDir, 'plugin.json'),
+        JSON.stringify({ name: 'hot-demo', displayName: 'Hot Demo', version: '4.0.0' }),
+      );
+      const appInst = await rpc('tools/call', {
+        name: 'app_install_plugin',
+        arguments: { source: srcDir, scope: 'global', mode: 'link', overwrite: true },
+      });
+      assert.equal(appInst.result.structuredContent.ok, true);
+      assert.equal(appInst.result.structuredContent.install.plugin.mode, 'link');
+      assert.equal(appInst.result.structuredContent.install.hotReload.reloaded, true);
+
+      // app_reinstall_plugin
+      await fs.writeFile(
+        path.join(srcDir, 'plugin.json'),
+        JSON.stringify({ name: 'hot-demo', displayName: 'Hot Demo', version: '5.0.0' }),
+      );
+      const appReinst = await rpc('tools/call', {
+        name: 'app_reinstall_plugin',
+        arguments: { dir: 'hot-demo', scope: 'global' },
+      });
+      assert.equal(appReinst.result.structuredContent.ok, true);
+      assert.equal(appReinst.result.structuredContent.install.plugin.version, '5.0.0');
+      assert.equal(appReinst.result.structuredContent.install.hotReload.reloaded, true);
+    });
+    // 3. Missing config.json (ENOENT): rollback unlinks newly created config.json, success creates enabled:true
+    await fs.rm(configPath, { force: true });
+    await assert.rejects(
+      () =>
+        installPlugin({
+          source: srcDir,
+          scope: 'global',
+          overwrite: true,
+          disableSettleMs: 0,
+          removeRetries: 0,
+          removeTarget: async () => {
+            const e = new Error('EBUSY');
+            e.code = 'EBUSY';
+            throw e;
+          },
+        }),
+      (err) => err.locked === true && err.hotReload.reason === 'locked-after-disable',
+    );
+    await assert.rejects(() => fs.lstat(configPath), { code: 'ENOENT' });
+
+    const enoentSuccess = await installPlugin({
+      source: srcDir,
+      scope: 'global',
+      overwrite: true,
+      disableSettleMs: 0,
+      installRegistry: registry,
+    });
+    assert.equal(enoentSuccess.hotReload.reloaded, true);
+    const createdCfg = JSON.parse(await fs.readFile(configPath, 'utf8'));
+    assert.equal(createdCfg.plugins['hot-demo'].enabled, true);
+  });
+});
+
+test('Group A2 + A3: preserves sibling keys & entry metadata, handles same-version & external global plugins, and keeps manifest-disabled plugins disabled', async () => {
+  await withIsolatedSandbox('agy-m1-a2-', async ({ sandbox, pluginsDir, builtinDir, dataDir, configPath }) => {
+    const extInstalled = path.join(pluginsDir, 'ext-plugin');
+    const extSrc = path.join(sandbox, 'ext-src');
+    await fs.mkdir(extInstalled, { recursive: true });
+    await fs.mkdir(extSrc, { recursive: true });
+
+    await fs.writeFile(
+      path.join(extInstalled, 'plugin.json'),
+      JSON.stringify({ name: 'ext-plugin', displayName: 'External Plugin', version: '1.0.0' }),
+    );
+    await fs.writeFile(path.join(extInstalled, 'payload.txt'), 'old-external', 'utf8');
+
+    await fs.writeFile(
+      path.join(extSrc, 'plugin.json'),
+      JSON.stringify({ name: 'ext-plugin', displayName: 'External Plugin', version: '1.0.0' }),
+    );
+    await fs.writeFile(path.join(extSrc, 'payload.txt'), 'new-same-version', 'utf8');
+
+    // Manifest-disabled plugin with NO entry in config.json
+    const disInstalled = path.join(pluginsDir, 'manifest-disabled');
+    const disSrc = path.join(sandbox, 'dis-src');
+    await fs.mkdir(disInstalled, { recursive: true });
+    await fs.mkdir(disSrc, { recursive: true });
+    await fs.writeFile(
+      path.join(disInstalled, 'plugin.json'),
+      JSON.stringify({ name: 'manifest-disabled', version: '1.0.0', disabled: true }),
+    );
+    await fs.writeFile(
+      path.join(disSrc, 'plugin.json'),
+      JSON.stringify({ name: 'manifest-disabled', version: '2.0.0', disabled: true }),
+    );
+
+    const seededConfig = {
+      userSettings: { editorFontSize: 14 },
+      sidecars: { telemetry: { port: 4444 } },
+      plugins: {
+        'other-plugin': { enabled: false, pinned: true },
+        'ext-plugin': { enabled: true, note: 'keep-me' },
+      },
+    };
+    await fs.writeFile(configPath, JSON.stringify(seededConfig, null, 2), 'utf8');
+
+    // Same-version update of untracked external plugin via MCP install_plugin
+    await withMcpServer({ dataDir, pluginsDir, builtinDir, configPath }, async ({ rpc }) => {
+      const res = await rpc('tools/call', {
+        name: 'install_plugin',
+        arguments: { source: extSrc, scope: 'global', overwrite: true },
+      });
+      assert.equal(res.result.isError, undefined);
+      assert.equal(res.result.structuredContent.lastInstall.hotReload.reloaded, true);
+      assert.equal(await fs.readFile(path.join(extInstalled, 'payload.txt'), 'utf8'), 'new-same-version');
+    });
+
+    const cfgAfterExt = JSON.parse(await fs.readFile(configPath, 'utf8'));
+    assert.deepEqual(cfgAfterExt.userSettings, seededConfig.userSettings);
+    assert.deepEqual(cfgAfterExt.sidecars, seededConfig.sidecars);
+    assert.deepEqual(cfgAfterExt.plugins['other-plugin'], seededConfig.plugins['other-plugin']);
+    assert.deepEqual(cfgAfterExt.plugins['ext-plugin'], { enabled: true, note: 'keep-me' });
+
+    // Manifest-disabled plugin stays disabled and never touches config.json
+    const rawBeforeDisabled = await fs.readFile(configPath, 'utf8');
+    const disRes = await installPlugin({
+      source: disSrc,
+      scope: 'global',
+      overwrite: true,
+      disableSettleMs: 0,
+    });
+    assert.equal(disRes.ok, true);
+    assert.equal(disRes.enabled, false);
+    assert.equal(disRes.hotReload.reason, 'originally-disabled');
+    assert.equal(disRes.hotReload.attempted, false);
+    assert.equal(disRes.hotReload.reloaded, false);
+    assert.equal(disRes.hotReload.manualActionRequired, false);
+    assert.equal(await fs.readFile(configPath, 'utf8'), rawBeforeDisabled);
+  });
+});
+
+test('Group B1-B5: fallback & manual guidance for workspace, builtin, corrupt/unwritable config, reenable failure, and SELF_UPDATE_BLOCKED', async () => {
+  await withIsolatedSandbox('agy-m1-b-', async ({ sandbox, pluginsDir, builtinDir, dataDir, configPath }) => {
+    const workspaceDir = path.join(sandbox, 'workspace');
+    const srcV1 = path.join(sandbox, 'src-v1');
+    const srcV2 = path.join(sandbox, 'src-v2');
+    await fs.mkdir(workspaceDir, { recursive: true });
+    await fs.mkdir(srcV1, { recursive: true });
+    await fs.mkdir(srcV2, { recursive: true });
+    await fs.writeFile(path.join(srcV1, 'plugin.json'), JSON.stringify({ name: 'fb-demo', displayName: 'Fallback Demo', version: '1.0.0' }));
+    await fs.writeFile(path.join(srcV2, 'plugin.json'), JSON.stringify({ name: 'fb-demo', displayName: 'Fallback Demo', version: '2.0.0' }));
+
+    // B1a: builtin scope guard
+    const builtinAssess = await assessHotReloadEligibility({ dirName: 'swarm', scope: 'builtin' });
+    assert.equal(builtinAssess.eligible, false);
+    assert.equal(builtinAssess.result.supported, false);
+    assert.equal(builtinAssess.result.manualActionRequired, true);
+    assert.equal(builtinAssess.result.reason, 'builtin-scope');
+    assert.ok(builtinAssess.result.manualHint.length > 0);
+
+    // B1b: workspace scope update via installPlugin & MCP install_plugin
+    const globalCfgRaw = '{"plugins":{"fb-demo":{"enabled":true}}}';
+    await fs.writeFile(configPath, globalCfgRaw, 'utf8');
+    await installPlugin({ source: srcV1, scope: 'workspace', workspacePath: workspaceDir });
+    const wsRes = await installPlugin({
+      source: srcV2,
+      scope: 'workspace',
+      workspacePath: workspaceDir,
+      overwrite: true,
+    });
+    assert.equal(wsRes.ok, true);
+    assert.equal(wsRes.hotReload.supported, false);
+    assert.equal(wsRes.hotReload.manualActionRequired, true);
+    assert.equal(wsRes.hotReload.reason, 'workspace-scope');
+    assert.equal(wsRes.hotReload.method, 'manual-fallback');
+    assert.equal(await fs.readFile(configPath, 'utf8'), globalCfgRaw);
+
+    await withMcpServer({ dataDir, pluginsDir, builtinDir, configPath }, async ({ rpc }) => {
+      const wsMcp = await rpc('tools/call', {
+        name: 'install_plugin',
+        arguments: { source: srcV2, scope: 'workspace', workspacePath: workspaceDir, overwrite: true },
+      });
+      assert.equal(wsMcp.result.isError, undefined);
+      assert.match(wsMcp.result.content[0].text, /manual action/i);
+      assert.match(wsMcp.result.content[0].text, /workspace/i);
+    });
+
+    // B2: corrupt config.json ({broken, [], {"plugins":[]}) never overwritten
+    await installPlugin({ source: srcV1, scope: 'global' });
+    for (const corruptText of ['{broken', '[]', '{"plugins":[]}']) {
+      await fs.writeFile(configPath, corruptText, 'utf8');
+      const unlockedCorrupt = await installPlugin({
+        source: srcV2,
+        scope: 'global',
+        overwrite: true,
+      });
+      assert.equal(unlockedCorrupt.ok, true);
+      assert.equal(unlockedCorrupt.hotReload.supported, false);
+      assert.equal(unlockedCorrupt.hotReload.manualActionRequired, true);
+      assert.equal(unlockedCorrupt.hotReload.reason, 'config-corrupt');
+      assert.equal(await fs.readFile(configPath, 'utf8'), corruptText);
+    }
+
+    // Locked overwrite with corrupt config.json surfaces config-corrupt over API & MCP
+    await fs.writeFile(configPath, '{broken', 'utf8');
+    await assert.rejects(
+      () =>
+        installPlugin({
+          source: srcV2,
+          scope: 'global',
+          overwrite: true,
+          removeRetries: 0,
+          removeTarget: async () => {
+            const e = new Error('EBUSY');
+            e.code = 'EBUSY';
+            throw e;
+          },
+        }),
+      (err) => err.hotReload.reason === 'config-corrupt' && err.hotReload.manualActionRequired === true,
+    );
+    assert.equal(await fs.readFile(configPath, 'utf8'), '{broken');
+
+    // B3: unwritable config.json (simulated EACCES and chmod 0o444)
+    const validCfg = JSON.stringify({ plugins: { 'fb-demo': { enabled: true } } }, null, 2);
+    await fs.writeFile(configPath, validCfg, 'utf8');
+    const unwritableHookRes = await installPlugin({
+      source: srcV2,
+      scope: 'global',
+      overwrite: true,
+      writeConfig: async () => {
+        const e = new Error('EACCES: simulated unwritable config');
+        e.code = 'EACCES';
+        throw e;
+      },
+    });
+    assert.equal(unwritableHookRes.ok, true);
+    assert.equal(unwritableHookRes.hotReload.reason, 'config-unwritable');
+    assert.equal(unwritableHookRes.hotReload.manualActionRequired, true);
+    assert.equal(unwritableHookRes.hotReload.customizationUri, 'customization://fb-demo');
+    assert.equal(await fs.readFile(configPath, 'utf8'), validCfg);
+
+    await fs.chmod(configPath, 0o444);
+    try {
+      const readOnlySnap = await inspectConfigSnapshot(configPath);
+      if (!readOnlySnap.writable) {
+        const roRes = await installPlugin({
+          source: srcV2,
+          scope: 'global',
+          overwrite: true,
+        });
+        assert.equal(roRes.hotReload.reason, 'config-unwritable');
+        assert.equal(roRes.hotReload.manualActionRequired, true);
+        assert.equal(await fs.readFile(configPath, 'utf8'), validCfg);
+      }
+    } finally {
+      await fs.chmod(configPath, 0o644).catch(() => {});
+    }
+
+    // B4: re-enable failure after replacement keeps v2 files, sets enabled=false, surfaces reenable-failed
+    await fs.writeFile(configPath, validCfg, 'utf8');
+    const reenableFailRes = await installPlugin({
+      source: srcV2,
+      scope: 'global',
+      overwrite: true,
+      disableSettleMs: 0,
+      writeConfig: async ({ configPath: targetCfg, rawText, phase }) => {
+        if (phase === 'reenable') {
+          const e = new Error('EACCES: simulated re-enable failure');
+          e.code = 'EACCES';
+          throw e;
+        }
+        await fs.writeFile(targetCfg, rawText, 'utf8');
+      },
+    });
+    assert.equal(reenableFailRes.ok, true);
+    assert.equal(reenableFailRes.enabled, false);
+    assert.equal(reenableFailRes.hotReload.reason, 'reenable-failed');
+    assert.equal(reenableFailRes.hotReload.attempted, true);
+    assert.equal(reenableFailRes.hotReload.succeeded, false);
+    assert.equal(reenableFailRes.hotReload.reloaded, false);
+    assert.equal(reenableFailRes.hotReload.manualActionRequired, true);
+    assert.equal(reenableFailRes.hotReload.customizationUri, 'customization://fb-demo');
+    assert.ok(reenableFailRes.steps.some((s) => s.phase === 'hot-reload' && s.status === 'warn'));
+    const diskManifest = JSON.parse(await fs.readFile(path.join(pluginsDir, 'fb-demo', 'plugin.json'), 'utf8'));
+    assert.equal(diskManifest.version, '2.0.0');
+
+    // B5: SELF_UPDATE_BLOCKED structured propagation over MCP install_plugin and app_install_plugin
+    const selfJunction = path.join(pluginsDir, 'plugin-installer');
+    await fs.symlink(REPO_ROOT, selfJunction, process.platform === 'win32' ? 'junction' : 'dir');
+    await fs.writeFile(path.join(sandbox, 'self-v2.txt'), 'unused');
+    const selfCandidate = path.join(sandbox, 'self-candidate');
+    await fs.mkdir(selfCandidate, { recursive: true });
+    await fs.writeFile(path.join(selfCandidate, 'plugin.json'), JSON.stringify({ name: 'plugin-installer', version: '9.9.9' }));
+
+    await withMcpServer({ dataDir, pluginsDir, builtinDir, configPath }, async ({ rpc }) => {
+      const mRes = await rpc('tools/call', {
+        name: 'install_plugin',
+        arguments: { source: selfCandidate, targetDirName: 'plugin-installer', scope: 'global', overwrite: true },
+      });
+      assert.equal(mRes.result.isError, true);
+      assert.equal(mRes.result.structuredContent.ok, false);
+      assert.equal(mRes.result.structuredContent.code, 'SELF_UPDATE_BLOCKED');
+      assert.equal(mRes.result.structuredContent.hotReload.reason, 'self-update-blocked');
+      assert.equal(mRes.result.structuredContent.hotReload.manualActionRequired, true);
+
+      const aRes = await rpc('tools/call', {
+        name: 'app_install_plugin',
+        arguments: { source: selfCandidate, targetDirName: 'plugin-installer', scope: 'global', overwrite: true },
+      });
+      assert.equal(aRes.result.isError, false);
+      assert.equal(aRes.result.structuredContent.ok, false);
+      assert.equal(aRes.result.structuredContent.code, 'SELF_UPDATE_BLOCKED');
+      assert.equal(aRes.result.structuredContent.hotReload.reason, 'self-update-blocked');
+    });
+  });
+});
+
+test('Group C1: cross-platform path resolution and zero hardcoded host paths in server/*.mjs', async () => {
+  await withIsolatedSandbox('agy-m1-c1-', async ({ sandbox }) => {
+    const customWs = path.join(sandbox, 'ws-root');
+    assert.equal(getWorkspacePluginsDir(customWs), path.join(path.resolve(customWs), '.agents', 'plugins'));
+    assert.equal(getWorkspacePluginsDir(''), null);
+    assert.equal(getGlobalPluginsDir(), path.resolve(process.env.ANTIGRAVITY_PLUGINS_DIR));
+    assert.equal(getConfigPath(), path.resolve(process.env.ANTIGRAVITY_CONFIG_PATH));
+
+    delete process.env.ANTIGRAVITY_BUILTIN_PLUGINS_DIR;
+    process.env.ANTIGRAVITY_APP_DATA_DIR = path.join(sandbox, 'app-data');
+    assert.equal(getBuiltinPluginsDir(), path.join(path.resolve(sandbox, 'app-data'), 'builtin', 'plugins'));
+
+    // Static scan of all server/*.mjs files for hardcoded user/host paths
+    const serverDir = path.join(REPO_ROOT, 'server');
+    const serverFiles = (await fs.readdir(serverDir)).filter((f) => f.endsWith('.mjs'));
+    const forbiddenPatterns = [
+      /[A-Za-z]:\\Users\\/i,
+      /[A-Za-z]:\\antigravity/i,
+      /\/Users\/[A-Za-z0-9._-]+/,
+      /\/home\/[A-Za-z0-9._-]+/,
+    ];
+    for (const file of serverFiles) {
+      const content = await fs.readFile(path.join(serverDir, file), 'utf8');
+      for (const re of forbiddenPatterns) {
+        assert.doesNotMatch(content, re, `server/${file} must not contain hardcoded host path matching ${re}`);
+      }
+    }
+  });
+});
+
+test(
+  'Group C2: POSIX executable bit (0o755) preserved across copyDirFiltered, synchronizeDirInPlace, and extractTarGz',
+  { skip: process.platform === 'win32' },
+  async () => {
+    await withIsolatedSandbox('agy-m1-c2-', async ({ sandbox, pluginsDir, configPath }) => {
+      const srcV1 = path.join(sandbox, 'src-v1');
+      const srcV2 = path.join(sandbox, 'src-v2');
+      await fs.mkdir(path.join(srcV1, 'bin'), { recursive: true });
+      await fs.mkdir(path.join(srcV2, 'bin'), { recursive: true });
+      await fs.writeFile(path.join(srcV1, 'plugin.json'), JSON.stringify({ name: 'posix-exec', version: '1.0.0' }));
+      await fs.writeFile(path.join(srcV1, 'bin', 'run.sh'), '#!/bin/sh\necho v1\n', { mode: 0o644 });
+
+      await fs.writeFile(path.join(srcV2, 'plugin.json'), JSON.stringify({ name: 'posix-exec', version: '2.0.0' }));
+      await fs.writeFile(path.join(srcV2, 'bin', 'run.sh'), '#!/bin/sh\necho v2\n', { mode: 0o755 });
+      await fs.chmod(path.join(srcV2, 'bin', 'run.sh'), 0o755);
+
+      await fs.writeFile(configPath, JSON.stringify({ plugins: { 'posix-exec': { enabled: true } } }), 'utf8');
+      await installPlugin({ source: srcV1, scope: 'global' });
+
+      // 1. Overwrite via replace
+      const resReplace = await installPlugin({ source: srcV2, scope: 'global', overwrite: true, disableSettleMs: 0 });
+      assert.equal(resReplace.replacementMode, 'replace');
+      const destScript = path.join(pluginsDir, 'posix-exec', 'bin', 'run.sh');
+      assert.equal((await fs.stat(destScript)).mode & 0o111, 0o111);
+
+      // 2. Downgrade to 0o644 then overwrite via in-place sync to 0o755
+      await fs.chmod(destScript, 0o644);
+      const resInPlace = await installPlugin({
+        source: srcV2,
+        scope: 'global',
+        overwrite: true,
+        disableSettleMs: 0,
+        removeRetries: 1,
+        removeRetryDelayMs: 5,
+        moveExistingToBackup: async () => {
+          const e = new Error('EPERM: force in-place');
+          e.code = 'EPERM';
+          throw e;
+        },
+      });
+      assert.equal(resInPlace.replacementMode, 'in-place');
+      assert.equal((await fs.stat(destScript)).mode & 0o111, 0o111);
+
+      // 3. extractTarGz preserves 0o755 mode
+      const header = Buffer.alloc(512, 0);
+      const data = Buffer.from('#!/bin/sh\necho tar\n', 'utf8');
+      header.write('pkg/tool.sh', 0, 11, 'utf8');
+      header.write('0000755\0', 100, 8, 'ascii');
+      header.write('0000000\0', 108, 8, 'ascii');
+      header.write('0000000\0', 116, 8, 'ascii');
+      header.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
+      header.write('00000000000\0', 136, 12, 'ascii');
+      header.fill(0x20, 148, 156);
+      header.write('0', 156, 1, 'ascii');
+      header.write('ustar\0', 257, 6, 'ascii');
+      header.write('00', 263, 2, 'ascii');
+      let sum = 0;
+      for (let i = 0; i < 512; i += 1) sum += header[i];
+      header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
+      const padded = Buffer.alloc(512, 0);
+      data.copy(padded);
+      const tarGz = zlib.gzipSync(Buffer.concat([header, padded, Buffer.alloc(1024, 0)]));
+      const tarOut = path.join(sandbox, 'tar-out');
+      await extractTarGz(tarGz, tarOut);
+      assert.equal((await fs.stat(path.join(tarOut, 'pkg', 'tool.sh'))).mode & 0o111, 0o111);
+    });
+  },
+);
+
+test('Group C3 + C4: EXDEV cross-device rename fallback, Windows case-insensitive sync, directory junctions, and retainedEmptyDirs', async () => {
+  await withIsolatedSandbox('agy-m1-c3-', async ({ sandbox, pluginsDir, configPath }) => {
+    const srcV1 = path.join(sandbox, 'src-v1');
+    const srcV2 = path.join(sandbox, 'src-v2');
+    const sharedSub = path.join(sandbox, 'shared-assets');
+    await fs.mkdir(sharedSub, { recursive: true });
+    await fs.writeFile(path.join(sharedSub, 'icon.txt'), 'icon', 'utf8');
+
+    await fs.mkdir(path.join(srcV1, 'Docs'), { recursive: true });
+    await fs.writeFile(path.join(srcV1, 'plugin.json'), JSON.stringify({ name: 'exdev-demo', version: '1.0.0' }));
+    await fs.writeFile(path.join(srcV1, 'Docs', 'Readme.txt'), 'v1-readme', 'utf8');
+
+    await fs.mkdir(path.join(srcV2, 'docs'), { recursive: true });
+    await fs.writeFile(path.join(srcV2, 'plugin.json'), JSON.stringify({ name: 'exdev-demo', version: '2.0.0' }));
+    await fs.writeFile(path.join(srcV2, 'docs', 'readme.txt'), 'v2-readme', 'utf8');
+    await fs.symlink(
+      sharedSub,
+      path.join(srcV2, 'linked-assets'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+
+    await fs.writeFile(configPath, JSON.stringify({ plugins: { 'exdev-demo': { enabled: true } } }), 'utf8');
+    await installPlugin({ source: srcV1, scope: 'global' });
+
+    // C3a: EXDEV during hot-disabled update triggers in-place sync fallback cleanly
+    const resExdevInPlace = await installPlugin({
+      source: srcV2,
+      scope: 'global',
+      overwrite: true,
+      disableSettleMs: 0,
+      moveExistingToBackup: async () => {
+        const e = new Error('EXDEV: cross-device link not permitted');
+        e.code = 'EXDEV';
+        throw e;
+      },
+    });
+    assert.equal(resExdevInPlace.ok, true);
+    assert.equal(resExdevInPlace.replacementMode, 'in-place');
+    assert.equal(resExdevInPlace.hotReload.method, 'config-toggle+in-place-sync');
+    assert.equal(
+      await fs.readFile(path.join(pluginsDir, 'exdev-demo', 'docs', 'readme.txt'), 'utf8'),
+      'v2-readme',
+    );
+    assert.equal(
+      await fs.readFile(path.join(pluginsDir, 'exdev-demo', 'linked-assets', 'icon.txt'), 'utf8'),
+      'icon',
+    );
+
+    // C3b: EXDEV when allowExdevFallback=true (hotReload: false) falls back to copy+remove backup
+    await fs.writeFile(path.join(srcV2, 'plugin.json'), JSON.stringify({ name: 'exdev-demo', version: '3.0.0' }));
+    const resExdevCopy = await installPlugin({
+      source: srcV2,
+      scope: 'global',
+      overwrite: true,
+      hotReload: false,
+      moveExistingToBackup: async () => {
+        const e = new Error('EXDEV: cross-device link not permitted');
+        e.code = 'EXDEV';
+        throw e;
+      },
+    });
+    assert.equal(resExdevCopy.ok, true);
+    assert.equal(resExdevCopy.replacementMode, 'replace');
+    assert.equal(resExdevCopy.plugin.version, '3.0.0');
+    assert.equal(resExdevCopy.hotReload.reason, 'hot-reload-disabled');
+
+    // C4: retainedEmptyDirs emits cleanup warn step when an obsolete subdir remains watched during in-place sync
+    if (process.platform === 'win32') {
+      const obsSrcV1 = path.join(sandbox, 'obs-v1');
+      const obsSrcV2 = path.join(sandbox, 'obs-v2');
+      await fs.mkdir(path.join(obsSrcV1, 'obsolete-watched'), { recursive: true });
+      await fs.writeFile(path.join(obsSrcV1, 'plugin.json'), JSON.stringify({ name: 'obs-watch', version: '1.0.0' }));
+      await fs.writeFile(path.join(obsSrcV1, 'obsolete-watched', 'old.txt'), 'old', 'utf8');
+      await fs.mkdir(obsSrcV2, { recursive: true });
+      await fs.writeFile(path.join(obsSrcV2, 'plugin.json'), JSON.stringify({ name: 'obs-watch', version: '2.0.0' }));
+      await fs.writeFile(configPath, JSON.stringify({ plugins: { 'obs-watch': { enabled: true } } }), 'utf8');
+
+      await installPlugin({ source: obsSrcV1, scope: 'global' });
+      const obsWatchedDir = path.join(pluginsDir, 'obs-watch', 'obsolete-watched');
+      const cwdLocker = spawn(process.execPath, ['-e', 'console.log("READY"); process.stdin.resume();'], {
+        cwd: obsWatchedDir,
+        stdio: ['pipe', 'pipe', 'ignore'],
+      });
+      try {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('Timed out waiting for cwd locker')), 5000);
+          cwdLocker.stdout.once('data', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+          cwdLocker.once('exit', (code) => {
+            clearTimeout(timer);
+            reject(new Error(`cwd locker exited early (${code})`));
+          });
+        });
+
+        const obsRes = await installPlugin({
+          source: obsSrcV2,
+          scope: 'global',
+          overwrite: true,
+          disableSettleMs: 0,
+          removeRetries: 1,
+          removeRetryDelayMs: 10,
+        });
+        assert.equal(obsRes.ok, true);
+        assert.equal(obsRes.replacementMode, 'in-place');
+        assert.equal(obsRes.hotReload.method, 'config-toggle+in-place-sync');
+        assert.ok(obsRes.steps.some((s) => s.phase === 'cleanup' && s.status === 'warn' && /obsolete empty folder/i.test(s.message)));
+      } finally {
+        cwdLocker.stdin.end();
+        cwdLocker.kill();
+        await new Promise((resolve) => {
+          if (cwdLocker.exitCode !== null || cwdLocker.signalCode !== null) resolve();
+          else {
+            cwdLocker.once('close', resolve);
+            setTimeout(resolve, 1000);
+          }
+        });
+      }
+    }
+  });
+});
+
+test('Group D1: <dir> keying (vs manifest.name), UTF-8 BOM + JSONC handling, sibling preservation, and raw JSONC rollback', async () => {
+  await withIsolatedSandbox('agy-m1-d1-', async ({ sandbox, pluginsDir, configPath }) => {
+    const srcV1 = path.join(sandbox, 'src-v1');
+    const srcV2 = path.join(sandbox, 'src-v2');
+    await fs.mkdir(srcV1, { recursive: true });
+    await fs.mkdir(srcV2, { recursive: true });
+    await fs.writeFile(path.join(srcV1, 'plugin.json'), JSON.stringify({ name: 'manifest-slug', version: '1.0.0' }));
+    await fs.writeFile(path.join(srcV2, 'plugin.json'), JSON.stringify({ name: 'manifest-slug', version: '2.0.0' }));
+
+    const jsoncConfig = `\uFEFF{\n  // Leading comment\n  "userSettings": { "theme": "light", },\n  "sidecars": { "alpha": { "port": 9001 } },\n  "plugins": {\n    "peer-plugin": { "enabled": false, },\n    "custom-dir-name": { "enabled": true, "extra": "keep", },\n  },\n}\n`;
+    await fs.writeFile(configPath, jsoncConfig, 'utf8');
+
+    await installPlugin({ source: srcV1, targetDirName: 'custom-dir-name', scope: 'global' });
+
+    // Rollback restores original raw JSONC byte-for-byte
+    await assert.rejects(
+      () =>
+        installPlugin({
+          source: srcV2,
+          targetDirName: 'custom-dir-name',
+          scope: 'global',
+          overwrite: true,
+          disableSettleMs: 0,
+          installRegistry: {
+            record: async () => {
+              throw new Error('Abort to test JSONC raw rollback');
+            },
+          },
+        }),
+      /Abort to test JSONC raw rollback/,
+    );
+    assert.equal(await fs.readFile(configPath, 'utf8'), jsoncConfig);
+
+    // Successful hot-update writes clean JSON without BOM, keyed strictly by custom-dir-name
+    const res = await installPlugin({
+      source: srcV2,
+      targetDirName: 'custom-dir-name',
+      scope: 'global',
+      overwrite: true,
+      disableSettleMs: 0,
+    });
+    assert.equal(res.hotReload.reloaded, true);
+    const rawAfter = await fs.readFile(configPath, 'utf8');
+    assert.equal(rawAfter.startsWith('\uFEFF'), false);
+    const parsedAfter = JSON.parse(rawAfter);
+    assert.deepEqual(parsedAfter.userSettings, { theme: 'light' });
+    assert.deepEqual(parsedAfter.sidecars, { alpha: { port: 9001 } });
+    assert.deepEqual(parsedAfter.plugins['peer-plugin'], { enabled: false });
+    assert.deepEqual(parsedAfter.plugins['custom-dir-name'], { enabled: true, extra: 'keep' });
+    assert.equal(parsedAfter.plugins['manifest-slug'], undefined);
+  });
+});
+
+test('Group D2: live child process watching config.json releases lock only on enabled=false with ordered timestamps', async () => {
+  await withIsolatedSandbox('agy-m1-d2-', async ({ sandbox, pluginsDir, configPath }) => {
+    const srcV1 = path.join(sandbox, 'src-v1');
+    const srcV2 = path.join(sandbox, 'src-v2');
+    await fs.mkdir(srcV1, { recursive: true });
+    await fs.mkdir(srcV2, { recursive: true });
+    await fs.writeFile(path.join(srcV1, 'plugin.json'), JSON.stringify({ name: 'live-watch-plugin', version: '1.0.0' }));
+    await fs.writeFile(path.join(srcV1, 'sidecar.lock'), 'locked-v1', 'utf8');
+    await fs.writeFile(path.join(srcV2, 'plugin.json'), JSON.stringify({ name: 'live-watch-plugin', version: '2.0.0' }));
+    await fs.writeFile(path.join(srcV2, 'sidecar.lock'), 'updated-v2', 'utf8');
+
+    await fs.writeFile(configPath, JSON.stringify({ plugins: { 'live-watch-plugin': { enabled: true } } }), 'utf8');
+    await installPlugin({ source: srcV1, scope: 'global' });
+
+    const destPath = path.join(pluginsDir, 'live-watch-plugin');
+    const lockFile = path.join(destPath, 'sidecar.lock');
+    const releaseLogPath = path.join(sandbox, 'release-timing.json');
+
+    // Child process holds exclusive OS lock (Windows FileShare.None, POSIX chmod/lock marker)
+    // and releases ONLY after observing plugins['live-watch-plugin'].enabled === false in config.json.
+    let watcherChild = null;
+    if (process.platform === 'win32') {
+      const psScript = [
+        '$ErrorActionPreference = "Stop"',
+        '$fs = [System.IO.File]::Open($env:LOCK_FILE, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)',
+        '[Console]::Out.WriteLine("LOCKED")',
+        '[Console]::Out.Flush()',
+        'while ($true) {',
+        '  Start-Sleep -Milliseconds 20',
+        '  try {',
+        '    $raw = [System.IO.File]::ReadAllText($env:CFG_PATH)',
+        '    $json = $raw | ConvertFrom-Json',
+        '    if ($json.plugins."live-watch-plugin".enabled -eq $false) {',
+        '      $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()',
+        '      $fs.Dispose()',
+        '      Set-Content -Path $env:LOG_PATH -Value ("{`"tRelease`":" + $ts + "}") -Encoding UTF8',
+        '      break',
+        '    }',
+        '  } catch {}',
+        '}',
+      ].join('\n');
+      watcherChild = spawn(resolvePowerShellBin(), ['-NoProfile', '-Command', psScript], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, LOCK_FILE: lockFile, CFG_PATH: configPath, LOG_PATH: releaseLogPath },
+        windowsHide: true,
+      });
+    } else {
+      const nodeLockerScript = `
+        const fs = require('node:fs');
+        const cfgPath = process.env.CFG_PATH;
+        const logPath = process.env.LOG_PATH;
+        const destDir = process.env.DEST_DIR;
+        process.chdir(destDir);
+        const fd = fs.openSync(process.env.LOCK_FILE, 'r+');
+        fs.chmodSync(destDir, 0o555);
+        process.stdout.write('LOCKED\\n');
+        const timer = setInterval(() => {
+          try {
+            const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+            if (cfg.plugins?.['live-watch-plugin']?.enabled === false) {
+              clearInterval(timer);
+              const tRelease = Date.now();
+              fs.chmodSync(destDir, 0o755);
+              fs.closeSync(fd);
+              fs.writeFileSync(logPath, JSON.stringify({ tRelease }));
+              process.exit(0);
+            }
+          } catch {}
+        }, 20);
+      `;
+      watcherChild = spawn(process.execPath, ['-e', nodeLockerScript], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, LOCK_FILE: lockFile, CFG_PATH: configPath, LOG_PATH: releaseLogPath, DEST_DIR: destPath },
+      });
+    }
+
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Timed out waiting for live lock child')), 8000);
+        let out = '';
+        watcherChild.stdout.setEncoding('utf8');
+        watcherChild.stdout.on('data', (chunk) => {
+          out += chunk;
+          if (out.includes('LOCKED')) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        watcherChild.once('exit', (code) => {
+          clearTimeout(timer);
+          if (!out.includes('LOCKED')) reject(new Error(`Lock child exited early (${code})`));
+        });
+      });
+
+      const events = [];
+      let tReplace = 0;
+      const res = await installPlugin({
+        source: srcV2,
+        scope: 'global',
+        overwrite: true,
+        disableSettleMs: 350,
+        writeConfig: async ({ configPath: targetCfg, rawText, phase }) => {
+          const t = Date.now();
+          events.push({ phase, t });
+          await fs.writeFile(targetCfg, rawText, 'utf8');
+        },
+        moveExistingToBackup: async (d, b) => {
+          tReplace = Date.now();
+          await fs.rename(d, b);
+        },
+      });
+
+      assert.equal(res.ok, true);
+      assert.equal(res.hotReload.reloaded, true);
+      assert.equal(await fs.readFile(lockFile, 'utf8'), 'updated-v2');
+      const { tRelease } = JSON.parse((await fs.readFile(releaseLogPath, 'utf8')).replace(/^\uFEFF/, ''));
+      const tDisable = events.find((e) => e.phase === 'disable').t;
+      const tReenable = events.find((e) => e.phase === 'reenable').t;
+      assert.ok(tDisable <= tRelease, `Expected tDisable (${tDisable}) <= tRelease (${tRelease})`);
+      assert.ok(tRelease <= tReplace, `Expected tRelease (${tRelease}) <= tReplace (${tReplace})`);
+      assert.ok(tReplace <= tReenable, `Expected tReplace (${tReplace}) <= tReenable (${tReenable})`);
+    } finally {
+      if (watcherChild && watcherChild.exitCode === null) {
+        watcherChild.kill();
+      }
+      await fs.chmod(destPath, 0o755).catch(() => {});
+    }
+  });
+});
+
+test(
+  'Group D3: agy CLI sandbox parity confirms <dir> key compatibility in isolated HOME/USERPROFILE',
+  { skip: !(await resolveAgyPath()) },
+  async () => {
+    const agyBin = await resolveAgyPath();
+    await withIsolatedSandbox('agy-m1-d3-', async ({ sandbox }) => {
+      const fakeHome = path.join(sandbox, 'fake-home');
+      const isolatedGlobalPlugins = path.join(fakeHome, '.gemini', 'config', 'plugins');
+      const isolatedConfigPath = path.join(fakeHome, '.gemini', 'config', 'config.json');
+      await fs.mkdir(isolatedGlobalPlugins, { recursive: true });
+
+      process.env.ANTIGRAVITY_PLUGINS_DIR = isolatedGlobalPlugins;
+      process.env.ANTIGRAVITY_CONFIG_PATH = isolatedConfigPath;
+
+      const srcV1 = path.join(sandbox, 'src-v1');
+      const srcV2 = path.join(sandbox, 'src-v2');
+      await fs.mkdir(srcV1, { recursive: true });
+      await fs.mkdir(srcV2, { recursive: true });
+      await fs.writeFile(path.join(srcV1, 'plugin.json'), JSON.stringify({ name: 'manifest-slug', version: '1.0.0' }));
+      await fs.writeFile(path.join(srcV2, 'plugin.json'), JSON.stringify({ name: 'manifest-slug', version: '2.0.0' }));
+
+      await fs.writeFile(isolatedConfigPath, JSON.stringify({ plugins: { 'custom-dir-name': { enabled: true } } }), 'utf8');
+      await installPlugin({ source: srcV1, targetDirName: 'custom-dir-name', scope: 'global' });
+      const upd = await installPlugin({
+        source: srcV2,
+        targetDirName: 'custom-dir-name',
+        scope: 'global',
+        overwrite: true,
+        disableSettleMs: 0,
+      });
+      assert.equal(upd.hotReload.reloaded, true);
+
+      const runAgy = (args) =>
+        new Promise((resolve, reject) => {
+          const child = spawn(agyBin, args, {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome },
+          });
+          let out = '';
+          let err = '';
+          child.stdout.on('data', (c) => { out += c; });
+          child.stderr.on('data', (c) => { err += c; });
+          child.once('close', (code) => {
+            if (code !== 0) reject(new Error(`agy ${args.join(' ')} failed (${code}): ${err || out}`));
+            else resolve(out);
+          });
+        });
+
+      const listJson = JSON.parse(await runAgy(['plugin', 'list', '--json']));
+      assert.equal(listJson.length, 1);
+      assert.equal(listJson[0].name, 'custom-dir-name');
+      assert.equal(listJson[0].enabled, true);
+      assert.equal(listJson[0].version, '2.0.0');
+
+      await runAgy(['plugin', 'disable', 'custom-dir-name']);
+      const cfgDisabled = JSON.parse(await fs.readFile(isolatedConfigPath, 'utf8'));
+      assert.equal(cfgDisabled.plugins['custom-dir-name'].enabled, false);
+
+      await runAgy(['plugin', 'enable', 'custom-dir-name']);
+      const cfgEnabled = JSON.parse(await fs.readFile(isolatedConfigPath, 'utf8'));
+      assert.equal(cfgEnabled.plugins['custom-dir-name'].enabled, true);
+    });
+  },
+);
+
+test('Group E1: reserved dirName (constructor, prototype, __proto__) rejected consistently in installPlugin and handled safely in assessHotReloadEligibility', async () => {
+  await withIsolatedSandbox('agy-m1-e1-', async ({ sandbox, pluginsDir, builtinDir, dataDir, configPath }) => {
+    const workspaceDir = path.join(sandbox, 'workspace');
+    await fs.mkdir(workspaceDir, { recursive: true });
+
+    for (const reserved of ['constructor', 'prototype', '__proto__']) {
+      const srcByManifest = path.join(sandbox, `src-manifest-${reserved}`);
+      await fs.mkdir(srcByManifest, { recursive: true });
+      await fs.writeFile(
+        path.join(srcByManifest, 'plugin.json'),
+        JSON.stringify({ name: reserved, displayName: `Reserved ${reserved}`, version: '1.0.0' }),
+      );
+
+      const srcByTarget = path.join(sandbox, `src-target-${reserved}`);
+      await fs.mkdir(srcByTarget, { recursive: true });
+      await fs.writeFile(
+        path.join(srcByTarget, 'plugin.json'),
+        JSON.stringify({ name: 'safe-plugin-name', displayName: 'Safe Name', version: '1.0.0' }),
+      );
+
+      const installCases = [
+        { source: srcByTarget, targetDirName: reserved, scope: 'global' },
+        { source: srcByTarget, targetDirName: reserved, scope: 'global', overwrite: true, hotReload: false },
+        { source: srcByTarget, targetDirName: reserved, scope: 'workspace', workspacePath: workspaceDir },
+        { source: srcByTarget, targetDirName: reserved, scope: 'workspace', workspacePath: workspaceDir, overwrite: true },
+      ];
+      if (reserved !== '__proto__') {
+        installCases.unshift(
+          { source: srcByManifest, scope: 'global' },
+          { source: srcByManifest, scope: 'global', overwrite: true },
+        );
+      } else {
+        await assert.rejects(
+          () => installPlugin({ source: srcByManifest, scope: 'global' }),
+          /Plugin validation failed/,
+        );
+      }
+
+      for (const opts of installCases) {
+        await assert.rejects(
+          () => installPlugin(opts),
+          (err) => err?.code === 'INVALID_PLUGIN_DIR' && /Invalid plugin directory name/.test(err.message),
+        );
+      }
+
+      // Neither pluginsDir nor workspace plugins dir should contain the reserved folder
+      await assert.rejects(() => fs.stat(path.join(pluginsDir, reserved)), { code: 'ENOENT' });
+      await assert.rejects(
+        () => fs.stat(path.join(workspaceDir, '.agents', 'plugins', reserved)),
+        { code: 'ENOENT' },
+      );
+
+      // assessHotReloadEligibility remains non-throwing across scopes/options
+      const globalAssess = await assessHotReloadEligibility({ dirName: reserved, scope: 'global', configPath });
+      assert.equal(globalAssess.eligible, false);
+      assert.equal(globalAssess.result.supported, false);
+      assert.equal(globalAssess.result.manualActionRequired, true);
+      assert.equal(globalAssess.result.method, 'manual-fallback');
+      assert.equal(globalAssess.result.reason, 'invalid-dir-name');
+
+      const wsAssess = await assessHotReloadEligibility({ dirName: reserved, scope: 'workspace', configPath });
+      assert.equal(wsAssess.eligible, false);
+      assert.equal(wsAssess.result.supported, false);
+      assert.equal(wsAssess.result.manualActionRequired, true);
+      assert.equal(wsAssess.result.method, 'manual-fallback');
+      assert.equal(wsAssess.result.reason, 'workspace-scope');
+      assert.equal(wsAssess.result.previousEnabled, null);
+      assert.equal(wsAssess.result.restoredEnabled, null);
+
+      const builtinAssess = await assessHotReloadEligibility({ dirName: reserved, scope: 'builtin', configPath });
+      assert.equal(builtinAssess.eligible, false);
+      assert.equal(builtinAssess.result.reason, 'builtin-scope');
+      assert.equal(builtinAssess.result.previousEnabled, null);
+      assert.equal(builtinAssess.result.restoredEnabled, null);
+
+      const disabledHrAssess = await assessHotReloadEligibility({
+        dirName: reserved,
+        scope: 'global',
+        hotReload: false,
+        configPath,
+      });
+      assert.equal(disabledHrAssess.eligible, false);
+      assert.equal(disabledHrAssess.result.manualActionRequired, true);
+      assert.equal(disabledHrAssess.result.method, 'manual-fallback');
+      assert.equal(disabledHrAssess.result.reason, 'hot-reload-disabled');
+
+      // Direct config mutation still strictly throws
+      await assert.rejects(
+        () => mutatePluginEnablement({ valid: true, configPath, config: {}, mode: 0o600 }, reserved, false),
+        (err) => err?.code === 'INVALID_PLUGIN_DIR',
+      );
+    }
+
+    // Also verify pre-existing reserved dir on disk is rejected cleanly on overwrite
+    const preExistingDir = path.join(pluginsDir, 'constructor');
+    await fs.mkdir(preExistingDir, { recursive: true });
+    await fs.writeFile(path.join(preExistingDir, 'plugin.json'), JSON.stringify({ name: 'constructor', version: '1.0.0' }));
+    const srcNormal = path.join(sandbox, 'src-normal');
+    await fs.mkdir(srcNormal, { recursive: true });
+    await fs.writeFile(path.join(srcNormal, 'plugin.json'), JSON.stringify({ name: 'safe-name', version: '2.0.0' }));
+    await assert.rejects(
+      () => installPlugin({ source: srcNormal, targetDirName: 'constructor', scope: 'global', overwrite: true }),
+      (err) => err?.code === 'INVALID_PLUGIN_DIR',
+    );
+
+    // MCP install_plugin propagates INVALID_PLUGIN_DIR cleanly
+    await withMcpServer({ dataDir, pluginsDir, builtinDir, configPath }, async ({ rpc }) => {
+      const mcpRes = await rpc('tools/call', {
+        name: 'install_plugin',
+        arguments: { source: srcNormal, targetDirName: 'prototype', scope: 'global' },
+      });
+      assert.equal(mcpRes.result.isError, true);
+      assert.equal(mcpRes.result.structuredContent.ok, false);
+      assert.equal(mcpRes.result.structuredContent.code, 'INVALID_PLUGIN_DIR');
+    });
+  });
+});
+
+test('Group E2: workspace scope plugin sharing dirName with disabled global plugin does not leak global override', async () => {
+  await withIsolatedSandbox('agy-m1-e2-', async ({ sandbox, pluginsDir, builtinDir, dataDir, configPath }) => {
+    const workspaceDir = path.join(sandbox, 'workspace');
+    const srcV1 = path.join(sandbox, 'src-v1');
+    const srcV2 = path.join(sandbox, 'src-v2');
+    const srcDisabledV2 = path.join(sandbox, 'src-disabled-v2');
+    await fs.mkdir(workspaceDir, { recursive: true });
+    await fs.mkdir(srcV1, { recursive: true });
+    await fs.mkdir(srcV2, { recursive: true });
+    await fs.mkdir(srcDisabledV2, { recursive: true });
+
+    await fs.writeFile(
+      path.join(srcV1, 'plugin.json'),
+      JSON.stringify({ name: 'shared-slug', displayName: 'Shared Slug', version: '1.0.0' }),
+    );
+    await fs.writeFile(
+      path.join(srcV2, 'plugin.json'),
+      JSON.stringify({ name: 'shared-slug', displayName: 'Shared Slug', version: '2.0.0' }),
+    );
+    await fs.writeFile(
+      path.join(srcDisabledV2, 'plugin.json'),
+      JSON.stringify({ name: 'shared-slug', displayName: 'Shared Slug', version: '2.1.0', disabled: true }),
+    );
+
+    // Global plugin sharing dirName 'shared-slug' is disabled in global config.json
+    const globalCfgRaw = JSON.stringify({ plugins: { 'shared-slug': { enabled: false } } }, null, 2);
+    const globalEnabledCfgRaw = JSON.stringify({ plugins: { 'shared-slug': { enabled: true } } }, null, 2);
+    await fs.writeFile(configPath, globalCfgRaw, 'utf8');
+    await installPlugin({ source: srcV1, scope: 'global' });
+
+    // Workspace fresh install with same dirName must not leak global config override
+    const wsFresh = await installPlugin({ source: srcV1, scope: 'workspace', workspacePath: workspaceDir });
+    assert.equal(wsFresh.ok, true);
+    assert.equal(wsFresh.enabled, true);
+    assert.equal(wsFresh.hotReload.previousEnabled, null);
+    assert.equal(wsFresh.hotReload.restoredEnabled, null);
+
+    // Workspace overwrite update must not leak global disabled override into enabled, hotReload telemetry, or listInstalledPlugins
+    const wsUpd = await installPlugin({
+      source: srcV2,
+      scope: 'workspace',
+      workspacePath: workspaceDir,
+      overwrite: true,
+    });
+    assert.equal(wsUpd.ok, true);
+    assert.equal(wsUpd.enabled, true);
+    assert.equal(wsUpd.hotReload.supported, false);
+    assert.equal(wsUpd.hotReload.manualActionRequired, true);
+    assert.equal(wsUpd.hotReload.reason, 'workspace-scope');
+    assert.equal(wsUpd.hotReload.previousEnabled, null);
+    assert.equal(wsUpd.hotReload.restoredEnabled, null);
+    assert.equal(await fs.readFile(configPath, 'utf8'), globalCfgRaw);
+
+    const invAfterUpd = await listInstalledPlugins({ workspacePath: workspaceDir });
+    const wsAfterUpd = invAfterUpd.plugins.find((p) => p.dir === 'shared-slug' && p.scope === 'workspace');
+    const globalAfterUpd = invAfterUpd.plugins.find((p) => p.dir === 'shared-slug' && p.scope === 'global');
+    assert.equal(wsAfterUpd?.enabled, true);
+    assert.equal(globalAfterUpd?.enabled, false);
+
+    // Workspace plugin with disabled: true in its own manifest reflects manifest disabled even if global config enables shared-slug
+    const wsManifestDisabled = await installPlugin({
+      source: srcDisabledV2,
+      scope: 'workspace',
+      workspacePath: workspaceDir,
+      overwrite: true,
+    });
+    assert.equal(wsManifestDisabled.ok, true);
+    assert.equal(wsManifestDisabled.enabled, false);
+    assert.equal(wsManifestDisabled.hotReload.reason, 'workspace-scope');
+    assert.equal(wsManifestDisabled.hotReload.previousEnabled, null);
+    assert.equal(wsManifestDisabled.hotReload.restoredEnabled, null);
+    assert.equal(await fs.readFile(configPath, 'utf8'), globalCfgRaw);
+
+    await fs.writeFile(configPath, globalEnabledCfgRaw, 'utf8');
+    const invReverse = await listInstalledPlugins({ workspacePath: workspaceDir });
+    const wsReverse = invReverse.plugins.find((p) => p.dir === 'shared-slug' && p.scope === 'workspace');
+    const globalReverse = invReverse.plugins.find((p) => p.dir === 'shared-slug' && p.scope === 'global');
+    assert.equal(wsReverse?.enabled, false);
+    assert.equal(globalReverse?.enabled, true);
+
+    // MCP install_plugin and app_reinstall_plugin inventory.plugins must stay consistent with installPlugin
+    await fs.writeFile(configPath, globalCfgRaw, 'utf8');
+    await withMcpServer({ dataDir, pluginsDir, builtinDir, configPath }, async ({ rpc }) => {
+      const mcpInstallEnabled = await rpc('tools/call', {
+        name: 'install_plugin',
+        arguments: {
+          source: srcV2,
+          scope: 'workspace',
+          workspacePath: workspaceDir,
+          overwrite: true,
+        },
+      });
+      assert.equal(mcpInstallEnabled.result.isError, undefined);
+      assert.equal(mcpInstallEnabled.result.structuredContent.lastInstall.enabled, true);
+      const wsFromInstall = mcpInstallEnabled.result.structuredContent.plugins.find(
+        (p) => p.dir === 'shared-slug' && p.scope === 'workspace',
+      );
+      const globalFromInstall = mcpInstallEnabled.result.structuredContent.plugins.find(
+        (p) => p.dir === 'shared-slug' && p.scope === 'global',
+      );
+      assert.equal(wsFromInstall?.enabled, true);
+      assert.equal(globalFromInstall?.enabled, false);
+      assert.equal(await fs.readFile(configPath, 'utf8'), globalCfgRaw);
+
+      const mcpReinstallEnabled = await rpc('tools/call', {
+        name: 'app_reinstall_plugin',
+        arguments: {
+          dir: 'shared-slug',
+          scope: 'workspace',
+          workspacePath: workspaceDir,
+        },
+      });
+      assert.equal(mcpReinstallEnabled.result.structuredContent.ok, true);
+      assert.equal(mcpReinstallEnabled.result.structuredContent.install.enabled, true);
+      const wsFromReinstall = mcpReinstallEnabled.result.structuredContent.inventory.plugins.find(
+        (p) => p.dir === 'shared-slug' && p.scope === 'workspace',
+      );
+      const globalFromReinstall = mcpReinstallEnabled.result.structuredContent.inventory.plugins.find(
+        (p) => p.dir === 'shared-slug' && p.scope === 'global',
+      );
+      assert.equal(wsFromReinstall?.enabled, true);
+      assert.equal(globalFromReinstall?.enabled, false);
+      assert.equal(await fs.readFile(configPath, 'utf8'), globalCfgRaw);
+
+      // Reverse case via MCP: global config has enabled: true while workspace manifest has disabled: true
+      await fs.writeFile(configPath, globalEnabledCfgRaw, 'utf8');
+      const mcpInstallDisabled = await rpc('tools/call', {
+        name: 'install_plugin',
+        arguments: {
+          source: srcDisabledV2,
+          scope: 'workspace',
+          workspacePath: workspaceDir,
+          overwrite: true,
+        },
+      });
+      assert.equal(mcpInstallDisabled.result.isError, undefined);
+      assert.equal(mcpInstallDisabled.result.structuredContent.lastInstall.enabled, false);
+      const wsDisabledInstall = mcpInstallDisabled.result.structuredContent.plugins.find(
+        (p) => p.dir === 'shared-slug' && p.scope === 'workspace',
+      );
+      const globalEnabledInstall = mcpInstallDisabled.result.structuredContent.plugins.find(
+        (p) => p.dir === 'shared-slug' && p.scope === 'global',
+      );
+      assert.equal(wsDisabledInstall?.enabled, false);
+      assert.equal(globalEnabledInstall?.enabled, true);
+
+      const mcpReinstallDisabled = await rpc('tools/call', {
+        name: 'app_reinstall_plugin',
+        arguments: {
+          dir: 'shared-slug',
+          scope: 'workspace',
+          workspacePath: workspaceDir,
+        },
+      });
+      assert.equal(mcpReinstallDisabled.result.structuredContent.ok, true);
+      assert.equal(mcpReinstallDisabled.result.structuredContent.install.enabled, false);
+      const wsDisabledReinstall = mcpReinstallDisabled.result.structuredContent.inventory.plugins.find(
+        (p) => p.dir === 'shared-slug' && p.scope === 'workspace',
+      );
+      const globalEnabledReinstall = mcpReinstallDisabled.result.structuredContent.inventory.plugins.find(
+        (p) => p.dir === 'shared-slug' && p.scope === 'global',
+      );
+      assert.equal(wsDisabledReinstall?.enabled, false);
+      assert.equal(globalEnabledReinstall?.enabled, true);
+      assert.equal(await fs.readFile(configPath, 'utf8'), globalEnabledCfgRaw);
+    });
+  });
+});
